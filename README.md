@@ -20,6 +20,7 @@ coefficients, not as an additive regressor.**
 
 Methodology spec: see [`docs/data_pipeline.md`](docs/data_pipeline.md).
 Engineering log + data-source audit: see [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
+Forward plan for Phases 4-6: see [`docs/NEXT_STEPS.md`](docs/NEXT_STEPS.md).
 
 ---
 
