@@ -54,12 +54,14 @@ def assemble_panel(
 
     print(f"[3/5] FOMC    dates + DFEDTARU surprise proxy")
     fo = fomc_mod.load_fomc(start, end, use_cache=use_cache)
+    fo = fomc_mod.align_to_trading_days(fo, panel.index)
     panel = panel.join(fo, how="left")
     panel["is_fomc"] = panel["is_fomc"].fillna(False).astype(bool)
     panel["mp_surprise"] = panel["mp_surprise"].fillna(0.0)
 
     print(f"[4/5] earnings {ticker} (yfinance)")
     er = earnings_mod.load_earnings(ticker, start, end, use_cache=use_cache)
+    er = earnings_mod.align_to_reaction_day(er, panel.index)
     panel = panel.join(er, how="left")
     panel["is_earnings"] = panel["is_earnings"].fillna(False).astype(bool)
 

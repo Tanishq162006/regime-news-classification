@@ -1,8 +1,9 @@
 """Bull/bear regime indicator (design doc §3, Step 3).
 
 Backward-looking only — built from the SPY benchmark, never from the
-target stock. Two binary outputs ``is_bull``, ``is_bear`` (mutually
-exclusive on every trading day after the initial warm-up).
+target stock, and lagged one day: the regime for day *t* uses closes up to
+*t*-1, so the crash that triggers a bear market does not pick its own bucket.
+Two binary outputs ``is_bull``, ``is_bear`` (mutually exclusive on every trading day after the initial warm-up).
 
 Rule (modified Lunde-Timmermann / 200-DMA + drawdown):
 
@@ -73,6 +74,7 @@ def regime_from_benchmark(close_spy: pd.Series, params: RegimeParams = RegimePar
         },
         index=s.index,
     )
+    out = out.shift(1, fill_value=False)
     out.index.name = "date"
     return out
 

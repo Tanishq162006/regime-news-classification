@@ -1,0 +1,56 @@
+ticker,name,sector,added,dollar_volume_2016,rank
+META,Meta Platforms,Communication Services,2013-12-23,2920183586.275243,1.0
+GOOGL,Alphabet Inc. (Class A),Communication Services,2006-04-03,1492411774.1015298,2.0
+NFLX,Netflix,Communication Services,2010-12-20,1287642297.5589359,3.0
+T,AT&T,Communication Services,1983-11-30,916854312.8461334,4.0
+DIS,Walt Disney Company (The),Communication Services,1976-06-30,791143856.7795103,5.0
+AMZN,Amazon,Consumer Discretionary,2005-11-18,2808552994.3149657,1.0
+BKNG,Booking Holdings,Consumer Discretionary,2009-11-06,763517244.8219572,2.0
+HD,Home Depot (The),Consumer Discretionary,1988-03-31,661404573.3308883,3.0
+MCD,McDonald's,Consumer Discretionary,1970-06-30,660812301.8261471,4.0
+NKE,"Nike, Inc.",Consumer Discretionary,1988-11-30,553072973.0383495,5.0
+PG,Procter & Gamble,Consumer Staples,1957-03-04,1020447082.5611993,1.0
+WMT,Walmart,Consumer Staples,1982-08-31,646987963.795873,2.0
+KO,Coca-Cola Company (The),Consumer Staples,1957-03-04,580768261.2360182,3.0
+PEP,PepsiCo,Consumer Staples,1957-03-04,465270979.9149014,4.0
+PM,Philip Morris International,Consumer Staples,2008-03-31,443211933.8024321,5.0
+XOM,ExxonMobil,Energy,1957-03-04,1056060795.7268276,1.0
+CVX,Chevron Corporation,Energy,1957-03-04,786525482.6255798,2.0
+SLB,Schlumberger,Energy,1957-03-04,543202989.5319484,3.0
+COP,ConocoPhillips,Energy,1957-03-04,414835030.11609405,4.0
+HAL,Halliburton,Energy,1957-03-04,398456719.0085986,5.0
+BAC,Bank of America,Financials,1976-06-30,1673455482.41992,1.0
+WFC,Wells Fargo,Financials,1976-06-30,1120429910.5824454,2.0
+JPM,JPMorgan Chase,Financials,1975-06-30,1112419266.3733618,3.0
+C,Citigroup,Financials,1988-05-31,1016717827.960971,4.0
+V,Visa Inc.,Financials,2009-12-21,735595208.0678546,5.0
+PFE,Pfizer,Health Care,1957-03-04,1002910221.8382591,1.0
+GILD,Gilead Sciences,Health Care,2004-07-01,900570902.2163785,2.0
+JNJ,Johnson & Johnson,Health Care,1973-06-30,849052309.7070361,3.0
+MRK,Merck & Co.,Health Care,1957-03-04,584798653.9210452,4.0
+BMY,Bristol Myers Squibb,Health Care,1957-03-04,557982601.0732,5.0
+GE,GE Aerospace,Industrials,1957-03-04,1073037074.5442638,1.0
+BA,Boeing,Industrials,1957-03-04,572850697.4719911,2.0
+LMT,Lockheed Martin,Industrials,1957-03-04,480783960.2586534,3.0
+DAL,Delta Air Lines,Industrials,2013-09-11,439677740.2968967,4.0
+RTX,RTX Corporation,Industrials,1957-03-04,430220175.59381175,5.0
+AAPL,Apple Inc.,Information Technology,1982-11-30,3981549478.746105,1.0
+MSFT,Microsoft,Information Technology,1994-06-01,1696396362.6538382,2.0
+INTC,Intel,Information Technology,1976-12-31,758020725.4456573,3.0
+CSCO,Cisco,Information Technology,1993-12-01,702136065.136827,4.0
+NVDA,Nvidia,Information Technology,2001-11-30,658219750.924978,5.0
+FCX,Freeport-McMoRan,Materials,2011-07-01,416665137.6629915,1.0
+LYB,LyondellBasell,Materials,2012-09-05,277246790.7373822,2.0
+NEM,Newmont,Materials,1969-06-30,276639077.5836952,3.0
+SHW,Sherwin-Williams,Materials,1964-06-30,231115771.3849749,4.0
+APD,Air Products,Materials,1985-04-30,205783871.80651662,5.0
+SPG,Simon Property Group,Real Estate,2002-06-26,268045813.01988268,1.0
+EQIX,Equinix,Real Estate,2015-03-20,242087682.29467,2.0
+AMT,American Tower,Real Estate,2007-11-19,232174512.62557924,3.0
+CCI,Crown Castle,Real Estate,2012-03-14,221548256.40439835,4.0
+PSA,Public Storage,Real Estate,2005-08-19,201915338.76112074,5.0
+SO,Southern Company,Utilities,1957-03-04,272491391.0169268,1.0
+NEE,NextEra Energy,Utilities,1976-06-30,267469732.1602776,2.0
+DUK,Duke Energy,Utilities,1976-06-30,258505605.61791676,3.0
+D,Dominion Energy,Utilities,2016-11-30,207841361.3996657,4.0
+EXC,Exelon,Utilities,1957-03-04,202267735.5220117,5.0

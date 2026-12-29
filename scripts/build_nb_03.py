@@ -9,24 +9,57 @@ OUT = ROOT / "notebooks" / "03_phase2_detectors.ipynb"
 nb = nbf.v4.new_notebook()
 cells: list = []
 
-cells.append(nbf.v4.new_markdown_cell("""# Phase 2 — Detectors + ensemble + validation
+cells.append(nbf.v4.new_markdown_cell("""# Phase 2 — News state, detectors and validation
 
-Three independent detectors of news-active periods, combined by 2-of-3
-ensemble vote and smoothed by a 5-day median filter:
+**Main rule: abnormal news volume on the previous day** (`news_state_vol`). Day *t* is
+news-active if the stock's share of all GDELT articles on day *t*-1 was above the 80th
+percentile of its own previous 60 trading days. No smoothing, no returns, no sentiment.
+The rule was written down in `docs/NEWS_STATE_RULE.md` before it was run.
+
+- Why volume: the corrected detectors mark almost every day active (AAPL 89%, JPM 99.7%,
+  full-sample), which leaves too few dormant days to compare with. They ask whether a
+  return–news relationship exists, not whether there is more news than usual.
+- Why the previous day: a large price move creates news the same day, so a state based on
+  day *t*'s own volume partly selects days by the size of their return. That same-day
+  version (`news_state_same`) is shown as a description only.
+
+**Robustness check: the detector ensemble.** Three independent detectors of
+news-active periods, combined by 2-of-3 vote and smoothed by a 5-day median filter:
 
 | Detector | What it asks |
 |---|---|
 | **A — Kalman TV-β** | Is the smoothed 95% CI on β_t excluding zero? |
 | **B — Rolling Granger** | Do lagged sent_innov terms add predictive power? |
-| **C — Bai-Perron breaks** | Are we inside a segment with a significant β? |
+| **C — Bai-Perron breaks** | Are we inside a segment with a significant β? (exact least-squares segmentation, BIC penalty) |
 
-Plus the §3 regime indicator (200-DMA + 15% drawdown on SPY → bull/bear).
+Two versions of the detector state:
+
+- **Full-sample** (`news_state`): smoothed Kalman estimate, centred windows, breaks
+  found on the whole history. The label for day *t* uses day *t* and later days.
+  Descriptive only.
+- **One-sided** (`news_state_rt`): the label for day *t* uses only earlier days. It is
+  built on `sent_innov_rt`, whose AR model is also fitted on earlier days only. That
+  model needs 252 days of history and the detectors another 252, so the first label
+  comes about two years after the news data starts.
+
+The full-sample label is chosen where the return–news slope is significant, so a
+larger θ_news on active days is partly built in and it cannot test H4. The volume state
+and the one-sided label can.
+
+Days outside the news source's coverage (before 2017 for GDELT) have no label in
+any version. They are not counted as dormant.
+
+Plus the §3 regime indicator (200-DMA + 15% drawdown on SPY → bull/bear), lagged one
+day: the regime for day *t* uses closes up to the day before.
 
 Validation battery (design doc §6 + Step 6):
-- Earnings hit rate (target ≥ 70%)
+- Earnings hit rate (target ≥ 70%); after-close announcements are dated to the next trading day
 - FOMC overlap (sanity stat)
 - Placebo (label shuffle, target ≈ 0)
-- OOS train/test stability"""))
+- OOS train/test stability
+
+The last two apply to the detectors only. The volume rule fits no model, so there is
+nothing to refit and they are reported as n/a."""))
 
 cells.append(nbf.v4.new_code_cell("""import sys
 from pathlib import Path
@@ -69,30 +102,50 @@ for s, e in zip(enters, exits):
 if len(enters) > len(exits):
     print(f"  {enters[-1].date()} → (open)")"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 2. Run all three detectors + ensemble"))
+cells.append(nbf.v4.new_markdown_cell("## 2. The four news states\n\nFirst the volume states, then the detector ensemble."))
 
-cells.append(nbf.v4.new_code_cell("""from pipeline.detectors import detector_kalman, detector_granger, detector_bai_perron, ensemble
+cells.append(nbf.v4.new_code_cell("""from pipeline.attention import attach_volume_state
+
+panel = attach_volume_state(panel)
+
+STATES = [("volume, previous day", "_vol"), ("volume, same day", "_same"),
+          ("detectors, full-sample", ""), ("detectors, one-sided", "_rt")]
+
+rows = []
+for label, sfx in STATES[:2]:
+    ok = panel[f"news_eligible{sfx}"]
+    rows.append({
+        "state": label,
+        "first day": ok[ok].index.min().date(),
+        "labelled days": int(ok.sum()),
+        "active days": int(panel.loc[ok, f"news_state{sfx}"].sum()),
+        "active share": round(float(panel.loc[ok, f"news_state{sfx}"].mean()), 3),
+    })
+pd.DataFrame(rows).set_index("state").T"""))
+
+cells.append(nbf.v4.new_code_cell("""from pipeline.detectors import attach_news_states, detector_kalman
 
 ret_col = f"ret_{TICKER.lower()}"
-y = panel[ret_col]
-x = panel["sent_innov"]
+panel = attach_news_states(panel, ret_col, granger_window=60, granger_lags=5,
+                           bp_min_size=60, smooth_window=5)
+A = detector_kalman(panel[ret_col], panel["sent_innov"])  # β path and SE for section 3
 
-print("Detector A — Kalman …")
-A = detector_kalman(y, x)
-print(f"  σ_η={A.sigma_eta:.4g}  σ_ε={A.sigma_eps:.4g}  active days={A.active.sum():,}")
+rows = []
+for label, sfx in STATES[2:]:
+    ok = panel[f"news_eligible{sfx}"]
+    rows.append({
+        "version": label,
+        "first day": ok[ok].index.min().date(),
+        "labelled days": int(ok.sum()),
+        "A (Kalman)": int(panel.loc[ok, f"det_kalman{sfx}"].sum()),
+        "B (Granger)": int(panel.loc[ok, f"det_granger{sfx}"].sum()),
+        "C (Bai-Perron)": int(panel.loc[ok, f"det_bai_perron{sfx}"].sum()),
+        "ensemble": int(panel.loc[ok, f"news_state{sfx}"].sum()),
+        "ensemble share": round(float(panel.loc[ok, f"news_state{sfx}"].mean()), 3),
+    })
+pd.DataFrame(rows).set_index("version").T"""))
 
-print("Detector B — Granger …")
-B = detector_granger(y, x, window=60, lags=5)
-print(f"  active days={B.sum():,}")
-
-print("Detector C — Bai-Perron …")
-C = detector_bai_perron(y, x, min_size=60)
-print(f"  active days={C.sum():,}")
-
-bundle = ensemble(A.active, B, C, smooth_window=5)
-print(f"\\nensemble raw = {bundle.raw.sum():,} days  smoothed = {bundle.news_state.sum():,} days")"""))
-
-cells.append(nbf.v4.new_markdown_cell("## 3. Time-varying β with 95% credible interval (Detector A)"))
+cells.append(nbf.v4.new_markdown_cell("## 3. Time-varying β with 95% credible interval (Detector A, robustness)\n\nShading marks the days detector A flags, not the volume state."))
 
 cells.append(nbf.v4.new_code_cell("""ci_low = A.beta_smoothed - 1.96 * A.beta_se
 ci_high = A.beta_smoothed + 1.96 * A.beta_se
@@ -114,13 +167,14 @@ ax.legend(loc="upper left")
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 4. Detector agreement — votes over time"))
+cells.append(nbf.v4.new_markdown_cell("## 4. Detector agreement — votes over time (robustness, full-sample version)"))
 
-cells.append(nbf.v4.new_code_cell("""votes = pd.DataFrame({
-    "A (Kalman)": A.active.astype(int),
-    "B (Granger)": B.astype(int),
-    "C (Bai-Perron)": C.astype(int),
-    "ensemble": bundle.news_state.astype(int),
+cells.append(nbf.v4.new_code_cell("""labelled = panel[panel["news_eligible"]]
+votes = pd.DataFrame({
+    "A (Kalman)": labelled["det_kalman"],
+    "B (Granger)": labelled["det_granger"],
+    "C (Bai-Perron)": labelled["det_bai_perron"],
+    "ensemble": labelled["news_state"].astype(int),
 })
 
 # 30-day rolling mean of each detector for readability
@@ -137,14 +191,15 @@ ax.legend(loc="upper right")
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 5. Final news_state overlay on price chart\n\nShaded bands = ensemble news-active windows. Earnings ● and FOMC ▽ as in Phase 1."))
+cells.append(nbf.v4.new_markdown_cell("## 5. Final news_state overlay on price chart\n\nShaded bands = news-active days under the main rule. Set `STATE_COL` to `news_state_same`, `news_state` or `news_state_rt` for the others. No bands can appear before the news data starts. Earnings ● and FOMC ▽ as in Phase 1."))
 
-cells.append(nbf.v4.new_code_cell("""close = panel[f"close_{TICKER.lower()}"]
+cells.append(nbf.v4.new_code_cell("""STATE_COL = "news_state_vol"
+close = panel[f"close_{TICKER.lower()}"]
 fig, ax = plt.subplots(figsize=(14, 6))
 ax.plot(close.index, close, color="tab:blue", lw=0.9, label=f"{TICKER} close (log)")
 ax.set_yscale("log")
 
-state = bundle.news_state.astype(int)
+state = panel[STATE_COL].astype(int)
 trans = state.diff().fillna(state.iloc[0]).astype(int)
 starts = state.index[trans == 1]
 ends = state.index[trans == -1]
@@ -170,41 +225,52 @@ ax.scatter(earn, close.loc[earn], marker="o", color="tab:red", s=22, label="earn
 # Custom legend entries
 import matplotlib.patches as mpatches
 handles, labels = ax.get_legend_handles_labels()
-handles.append(mpatches.Patch(color="tab:orange", alpha=0.4, label="news-active (ensemble)"))
+handles.append(mpatches.Patch(color="tab:orange", alpha=0.4, label=f"news-active ({STATE_COL})"))
 handles.append(mpatches.Patch(color="tab:gray", alpha=0.4, label="bear regime"))
 ax.legend(handles=handles, loc="upper left")
 ax.set_title(f"{TICKER} — news-active windows × bear regime overlay")
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 6. Validation battery"))
+cells.append(nbf.v4.new_markdown_cell("## 6. Validation battery\n\nRun for each state. Earnings and FOMC figures count only the days that state labels. The placebo and train/test checks rerun the detectors behind a detector state and are n/a for the volume states. The 70% earnings target was set for the detectors."))
 
 cells.append(nbf.v4.new_code_cell("""from pipeline.validation import validate_all
 
-# Inject the news_state into the panel for validate_all
-panel_v = panel.join(bundle.news_state, how="left")
-panel_v["news_state"] = panel_v["news_state"].fillna(False).astype(bool)
+reports = {}
+for label, sfx in STATES:
+    # validate_all picks the checks from the state's column name.
+    reports[label] = validate_all(panel, panel[f"news_state{sfx}"], TICKER)
 
-report = validate_all(panel_v, panel_v["news_state"], TICKER)
-print()
-print("─" * 50)
-print(f"  earnings hit rate  : {report.earnings_hit_n}/{report.earnings_total_n} = {report.earnings_hit_rate:.1%}  (target ≥ 70%)")
-print(f"  FOMC overlap on-day: {report.fomc_overlap:.1%}")
-print(f"  FOMC overlap ±2d   : {report.detail['fomc_overlap_w2']:.1%}")
-print(f"  placebo active     : {report.placebo_active_frac:.1%}  (should ≈ 0%)")
-print(f"  train active       : {report.train_active_frac:.1%}")
-print(f"  test active        : {report.test_active_frac:.1%}")
+def pct(x):
+    return "n/a" if pd.isna(x) else f"{x:.1%}"
+
+for label, report in reports.items():
+    print()
+    print("─" * 50)
+    print(f"  {label}")
+    print(f"  earnings hit rate  : {report.earnings_hit_n}/{report.earnings_total_n} = {pct(report.earnings_hit_rate)}  (target ≥ 70%)")
+    print(f"  FOMC overlap on-day: {pct(report.fomc_overlap)}")
+    print(f"  FOMC overlap ±2d   : {pct(report.detail['fomc_overlap_w2'])}")
+    print(f"  placebo active     : {pct(report.placebo_active_frac)}  (should ≈ 0%)")
+    print(f"  train active       : {pct(report.train_active_frac)}")
+    print(f"  test active        : {pct(report.test_active_frac)}")
 print("─" * 50)"""))
 
 cells.append(nbf.v4.new_markdown_cell("""## Phase 2 takeaways
 
-To interpret these results meaningfully, supply a real news corpus at
-`data/raw/news_<TICKER>.parquet`. Diagnostics to inspect:
+Diagnostics to inspect:
 
+- Active share of the main state. The cut is the top fifth of the past 60 days, so a share near 20% is expected.
+- How far the volume state and the detector states disagree. They answer different questions.
 - Active fraction of each individual detector — A (Kalman), B (Granger), C (Bai-Perron) — should disagree often (different failure modes).
-- Ensemble news-state should concentrate around earnings windows, regulatory events, sector shocks, and macro inflection points — not be uniformly always-on or always-off.
+- A detector state that is on almost every day says that a relationship exists, not that there is more news than usual.
 - Placebo (label shuffle, design doc §6) should drop ensemble active fraction to ≈ 0% — this is the falsifiability check.
 - Earnings hit rate target ≥ 70% (design doc §6).
+
+**Why the detectors are a robustness check.** When the return–news slope is stable, the
+Kalman interval excludes zero on most days and Bai-Perron returns one significant
+segment, so most days are active and the dormant state is thin. The main rule is
+therefore abnormal news volume; see `docs/NEWS_STATE_RULE.md`.
 
 **Next: Phase 3 — 4-bucket regression with the cross of regime × news_state.**"""))
 

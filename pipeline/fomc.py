@@ -5,7 +5,8 @@ Two outputs joined onto the daily panel:
 * ``is_fomc``     — boolean, True on FOMC statement-release dates
 * ``mp_surprise`` — change in the federal funds target upper bound (DFEDTARU)
                     on FOMC dates, in decimal (e.g., a 25bp hike → +0.0025).
-                    Zero on non-FOMC dates.
+                    Zero on non-FOMC dates. **Positive = tightening**, so a
+                    negative θ_FOMC means the stock falls when rates rise.
 
 Caveat: a true Kuttner (2001) surprise requires Fed-funds futures intraday
 quotes (paid). The DFEDTARU change is a free proxy — it captures the
@@ -26,7 +27,6 @@ import requests
 CACHE_DIR = Path(__file__).resolve().parent.parent / "data" / "raw"
 FRED_DFEDTARU = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DFEDTARU"
 
-_HEADERS = {"User-Agent": "Mozilla/5.0 (research; tanisshqajain@gmail.com)"}
 
 # Scheduled FOMC statement-release dates 2010-2025 + key intermeeting actions.
 FOMC_DATES: list[str] = [
@@ -83,7 +83,7 @@ FOMC_DATES: list[str] = [
 
 def _fetch_dfedtaru() -> pd.Series:
     """Daily federal funds target upper bound from FRED, decimal units."""
-    r = requests.get(FRED_DFEDTARU, headers=_HEADERS, timeout=60)
+    r = requests.get(FRED_DFEDTARU, timeout=60)
     r.raise_for_status()
     df = pd.read_csv(pd.io.common.StringIO(r.text))
     df.columns = [c.strip().lower() for c in df.columns]
@@ -116,10 +116,12 @@ def load_fomc(start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
         # accounting for when a target change becomes effective in DFEDTARU.
         before = rate_full.reindex(fomc_idx - pd.Timedelta(days=1)).values
         after = rate_full.reindex(fomc_idx + pd.Timedelta(days=2)).values
-        surprise = pd.Series(after - before, index=fomc_idx).fillna(0.0)
+        surprise = pd.Series(after - before, index=fomc_idx)
+        if surprise.isna().any() or fomc_idx.max() > rate.index.max():
+            raise ValueError("target-rate series does not cover every meeting")
     except Exception as exc:  # pragma: no cover — diagnostic only
-        print(f"[fomc] FRED DFEDTARU fetch failed ({exc}); mp_surprise → 0")
-        surprise = pd.Series(0.0, index=fomc_idx)
+        # Zeros here would silently turn every meeting into a non-event.
+        raise RuntimeError(f"FRED DFEDTARU fetch failed: {exc}") from exc
 
     out = pd.DataFrame(
         {
@@ -131,6 +133,14 @@ def load_fomc(start: str, end: str, use_cache: bool = True) -> pd.DataFrame:
     out.index.name = "date"
     out.to_parquet(cache)
     return out
+
+
+def align_to_trading_days(fomc: pd.DataFrame, trading_days: pd.DatetimeIndex) -> pd.DataFrame:
+    """Move weekend announcements (2020-03-15) to the next trading day."""
+    days = trading_days.sort_values()
+    f = fomc[(fomc.index >= days[0]) & (fomc.index <= days[-1])]
+    key = pd.DatetimeIndex(days[days.searchsorted(f.index, side="left")], name="date")
+    return f.groupby(key).agg({"is_fomc": "any", "mp_surprise": "sum"})
 
 
 if __name__ == "__main__":

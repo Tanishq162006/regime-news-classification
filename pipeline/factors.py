@@ -20,7 +20,7 @@ BASE = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp"
 FF5_URL = f"{BASE}/F-F_Research_Data_5_Factors_2x3_daily_CSV.zip"
 MOM_URL = f"{BASE}/F-F_Momentum_Factor_daily_CSV.zip"
 
-_HEADERS = {"User-Agent": "Mozilla/5.0 (research; tanisshqajain@gmail.com)"}
+_HEADERS = {"User-Agent": "Mozilla/5.0 (academic research script)"}
 
 
 def _fetch_zip_csv(url: str) -> bytes:

@@ -1,0 +1,178 @@
+{
+ "AAPL": [
+  "Apple Inc"
+ ],
+ "MSFT": [
+  "Microsoft"
+ ],
+ "GOOGL": [
+  "Google",
+  "Alphabet"
+ ],
+ "AMZN": [
+  "Amazon"
+ ],
+ "META": [
+  "Meta Platforms",
+  "Facebook"
+ ],
+ "TSLA": [
+  "Tesla"
+ ],
+ "NVDA": [
+  "Nvidia"
+ ],
+ "JPM": [
+  "JPMorgan"
+ ],
+ "JNJ": [
+  "Johnson & Johnson"
+ ],
+ "NFLX": [
+  "Netflix"
+ ],
+ "T": [
+  "AT&T"
+ ],
+ "DIS": [
+  "Walt Disney"
+ ],
+ "BKNG": [
+  "Booking Holdings",
+  "Priceline"
+ ],
+ "HD": [
+  "Home Depot"
+ ],
+ "MCD": [
+  "McDonald's"
+ ],
+ "NKE": [
+  "Nike"
+ ],
+ "PG": [
+  "Procter & Gamble"
+ ],
+ "WMT": [
+  "Walmart"
+ ],
+ "KO": [
+  "Coca Cola"
+ ],
+ "PEP": [
+  "PepsiCo"
+ ],
+ "PM": [
+  "Philip Morris"
+ ],
+ "XOM": [
+  "ExxonMobil",
+  "Exxon Mobil"
+ ],
+ "CVX": [
+  "Chevron"
+ ],
+ "SLB": [
+  "Schlumberger"
+ ],
+ "COP": [
+  "ConocoPhillips"
+ ],
+ "HAL": [
+  "Halliburton"
+ ],
+ "BAC": [
+  "Bank of America"
+ ],
+ "WFC": [
+  "Wells Fargo"
+ ],
+ "C": [
+  "Citigroup"
+ ],
+ "V": [
+  "Visa Inc"
+ ],
+ "PFE": [
+  "Pfizer"
+ ],
+ "GILD": [
+  "Gilead"
+ ],
+ "MRK": [
+  "Merck"
+ ],
+ "BMY": [
+  "Bristol Myers Squibb"
+ ],
+ "GE": [
+  "General Electric",
+  "GE Aerospace"
+ ],
+ "BA": [
+  "Boeing"
+ ],
+ "LMT": [
+  "Lockheed Martin"
+ ],
+ "DAL": [
+  "Delta Air Lines"
+ ],
+ "RTX": [
+  "Raytheon",
+  "United Technologies"
+ ],
+ "INTC": [
+  "Intel Corp",
+  "Intel Corporation"
+ ],
+ "CSCO": [
+  "Cisco"
+ ],
+ "FCX": [
+  "Freeport McMoRan"
+ ],
+ "LYB": [
+  "LyondellBasell"
+ ],
+ "NEM": [
+  "Newmont"
+ ],
+ "SHW": [
+  "Sherwin Williams"
+ ],
+ "APD": [
+  "Air Products"
+ ],
+ "SPG": [
+  "Simon Property Group"
+ ],
+ "EQIX": [
+  "Equinix"
+ ],
+ "AMT": [
+  "American Tower"
+ ],
+ "CCI": [
+  "Crown Castle"
+ ],
+ "PSA": [
+  "Public Storage"
+ ],
+ "SO": [
+  "Southern Company"
+ ],
+ "NEE": [
+  "NextEra Energy"
+ ],
+ "DUK": [
+  "Duke Energy"
+ ],
+ "D": [
+  "Dominion Energy",
+  "Dominion Resources"
+ ],
+ "EXC": [
+  "Exelon"
+ ]
+}

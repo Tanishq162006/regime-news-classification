@@ -177,41 +177,63 @@ def aggregate_daily(scored: pd.DataFrame) -> pd.DataFrame:
 # Sentiment innovation (AR(5) residual w/ volume controls)
 # ----------------------------------------------------------------------
 
-def compute_sent_innov(daily: pd.DataFrame, lags: int = 5) -> pd.Series:
-    """Residual of ``sent`` from AR(``lags``) with ``vol`` controls.
+RT_BURN_IN = 252  # days of history before the first real-time innovation
+RT_REFIT = 21     # re-estimate the real-time AR once a month
 
-    Implemented as OLS via numpy.linalg.lstsq to avoid a statsmodels dependency
-    here — keeps this module fast for repeat runs.
-    """
-    if daily.empty or "sent" not in daily.columns:
-        return pd.Series(dtype=float)
 
-    s = daily["sent"].copy()
-    v = daily["vol"].copy() if "vol" in daily.columns else pd.Series(0.0, index=s.index)
-
-    X_cols = []
-    names = []
+def _ar_design(daily: pd.DataFrame, lags: int) -> tuple[pd.Series, pd.DataFrame]:
+    s = daily["sent"]
+    v = daily["vol"] if "vol" in daily.columns else pd.Series(0.0, index=s.index)
+    cols = {"const": pd.Series(1.0, index=s.index)}
     for k in range(1, lags + 1):
-        X_cols.append(s.shift(k))
-        names.append(f"sent_lag{k}")
-        X_cols.append(v.shift(k))
-        names.append(f"vol_lag{k}")
-    X = pd.concat(X_cols, axis=1)
-    X.columns = names
-    X.insert(0, "const", 1.0)
+        cols[f"sent_lag{k}"] = s.shift(k)
+        cols[f"vol_lag{k}"] = v.shift(k)
+    X = pd.DataFrame(cols)
+    ok = X.notna().all(axis=1) & s.notna()
+    return s[ok], X[ok]
 
-    y = s.copy()
-    valid = X.dropna().index.intersection(y.dropna().index)
-    if len(valid) < lags + 5:
-        return pd.Series(np.nan, index=s.index, name="sent_innov")
 
-    Xv = X.loc[valid].to_numpy()
-    yv = y.loc[valid].to_numpy()
-    beta, *_ = np.linalg.lstsq(Xv, yv, rcond=None)
-    yhat = Xv @ beta
-    resid = pd.Series(np.nan, index=s.index, name="sent_innov")
-    resid.loc[valid] = yv - yhat
-    return resid
+def compute_sent_innov(daily: pd.DataFrame, lags: int = 5) -> pd.Series:
+    """Residual of ``sent`` from AR(``lags``) with ``vol`` controls, fitted on the full sample."""
+    y, X = _ar_design(daily, lags)
+    if len(y) < 3 * X.shape[1]:
+        return pd.Series(np.nan, index=daily.index, name="sent_innov")
+    beta, *_ = np.linalg.lstsq(X.to_numpy(), y.to_numpy(), rcond=None)
+    return (y - X.to_numpy() @ beta).reindex(daily.index).rename("sent_innov")
+
+
+def compute_sent_innov_rt(daily: pd.DataFrame, lags: int = 5, burn_in: int = RT_BURN_IN,
+                          refit: int = RT_REFIT) -> pd.Series:
+    """Same residual, with coefficients estimated only on earlier days."""
+    y, X = _ar_design(daily, lags)
+    yv, Xv = y.to_numpy(), X.to_numpy()
+    resid = np.full(len(yv), np.nan)
+    for lo in range(burn_in, len(yv), refit):
+        beta, *_ = np.linalg.lstsq(Xv[:lo], yv[:lo], rcond=None)
+        resid[lo:lo + refit] = yv[lo:lo + refit] - Xv[lo:lo + refit] @ beta
+    return pd.Series(resid, index=y.index).reindex(daily.index).rename("sent_innov_rt")
+
+
+def to_trading_days(daily: pd.DataFrame, trading_days: pd.DatetimeIndex) -> pd.DataFrame:
+    """Move weekend and holiday news to the next trading day, whose return reacts to it.
+
+    ``vol`` is summed and ``sent`` is volume-weighted. A trading day with no
+    observation at all stays NaN: a gap in the source is not neutral news.
+    ``news_share`` is the stock's articles over all GDELT articles, summed over
+    the same days on both sides; NaN if the source gives no total.
+    """
+    days = trading_days.sort_values()
+    d = daily[daily["sent"].notna() & (daily.index >= days[0]) & (daily.index <= days[-1])]
+    vol = d["vol"].fillna(0).astype(float)
+    # +1 keeps days with a tone reading but no recorded volume in the average.
+    w = vol + 1.0
+    key = days[days.searchsorted(d.index, side="left")]
+    total = d["total_vol"].astype(float) if "total_vol" in d.columns else pd.Series(0.0, index=d.index)
+    counted = vol.where(total > 0, 0.0)  # both sides of the share use the same days
+    g = pd.DataFrame({"vol": vol, "w": w, "ws": w * d["sent"],
+                      "counted": counted, "total": total}).groupby(key).sum()
+    return pd.DataFrame({"vol": g["vol"], "sent": g["ws"] / g["w"],
+                         "news_share": g["counted"] / g["total"].where(g["total"] > 0)}).reindex(days)
 
 
 # ----------------------------------------------------------------------
@@ -224,15 +246,14 @@ class FeatureBundle:
     method: str
 
 
-def build_news_features(news: pd.DataFrame, use_finbert: bool = True, lags: int = 5) -> FeatureBundle:
+def build_news_features(news: pd.DataFrame, use_finbert: bool = True) -> FeatureBundle:
     scored = score_articles(news, use_finbert=use_finbert)
     method = scored.attrs.get("sentiment_method", "unknown")
     daily = aggregate_daily(scored)
-    daily["sent_innov"] = compute_sent_innov(daily, lags=lags)
     return FeatureBundle(daily=daily, method=method)
 
 
-def build_features_from_timeline(timeline: pd.DataFrame, lags: int = 5) -> FeatureBundle:
+def build_features_from_timeline(timeline: pd.DataFrame) -> FeatureBundle:
     """Build daily features from a pre-aggregated timeline (e.g., GDELT TimelineTone).
 
     Skips FinBERT/aggregation since vol and sent are already computed.
@@ -242,7 +263,7 @@ def build_features_from_timeline(timeline: pd.DataFrame, lags: int = 5) -> Featu
     Expected input columns: date, ticker, vol, sent (other columns ignored).
     """
     if timeline.empty:
-        return FeatureBundle(daily=pd.DataFrame(columns=["vol", "sent", "dispersion", "novelty", "sent_innov"]),
+        return FeatureBundle(daily=pd.DataFrame(columns=["vol", "sent", "dispersion", "novelty"]),
                              method="gdelt_timeline")
 
     df = timeline.copy()
@@ -255,26 +276,35 @@ def build_features_from_timeline(timeline: pd.DataFrame, lags: int = 5) -> Featu
     else:
         df["date"] = pd.to_datetime(df["date"]).dt.normalize()
 
-    daily = df.set_index("date").sort_index()[["vol", "sent"]]
+    if "gdelt_total_vol" in df.columns:
+        df["total_vol"] = df["gdelt_total_vol"]
+    keep = [c for c in ("vol", "sent", "total_vol") if c in df.columns]
+    daily = df.set_index("date").sort_index()[keep]
     daily["dispersion"] = float("nan")  # not derivable from pre-aggregated tone
     daily["novelty"] = float("nan")     # likewise — would need headlines
-    daily["sent_innov"] = compute_sent_innov(daily, lags=lags)
     return FeatureBundle(daily=daily, method="gdelt_timeline")
 
 
-def attach_news_features(panel: pd.DataFrame, daily_features: pd.DataFrame) -> pd.DataFrame:
-    """Join daily features onto the trading-day panel; fill no-news days with neutral defaults."""
-    out = panel.join(daily_features, how="left")
-    if "vol" in out.columns:
-        out["vol"] = out["vol"].fillna(0).astype(int)
-    if "sent" in out.columns:
-        out["sent"] = out["sent"].fillna(0.0)
-    if "dispersion" in out.columns:
-        out["dispersion"] = out["dispersion"].fillna(0.0)
-    if "novelty" in out.columns:
-        out["novelty"] = out["novelty"].fillna(0.0)
-    if "sent_innov" in out.columns:
-        out["sent_innov"] = out["sent_innov"].fillna(0.0)
+def attach_news_features(panel: pd.DataFrame, daily_features: pd.DataFrame, lags: int = 5) -> pd.DataFrame:
+    """Put daily news on the trading-day panel and compute the sentiment innovations.
+
+    Adds ``vol``, ``sent``, ``news_share``, ``has_news_data``, ``sent_innov`` (AR fitted on the
+    full sample) and ``sent_innov_rt`` (AR fitted on earlier days only). Days
+    without news data stay NaN, so the detectors and the regression drop them
+    instead of calling them dormant.
+    """
+    out = panel.copy()
+    extra = [c for c in ("dispersion", "novelty") if c in daily_features.columns]
+    if len(daily_features):
+        news = to_trading_days(daily_features, out.index)
+    else:
+        news = pd.DataFrame({"vol": np.nan, "sent": np.nan, "news_share": np.nan}, index=out.index)
+    for c in ("vol", "sent", "news_share"):
+        out[c] = news[c]
+    out = out.join(daily_features[extra], how="left")
+    out["has_news_data"] = out["sent"].notna()
+    out["sent_innov"] = compute_sent_innov(news, lags=lags)
+    out["sent_innov_rt"] = compute_sent_innov_rt(news, lags=lags)
     return out
 
 

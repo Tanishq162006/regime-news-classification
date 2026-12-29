@@ -6,15 +6,18 @@ Run:
 Sidebar:
     ticker, start/end, regime params (DMA window, drawdown threshold),
     detector params (Granger window, BP min-segment, smoother window),
-    news source (csv real corpus / empty).
+    news source (GDELT timeline / csv real corpus / empty),
+    news state (previous-day volume / same-day volume / detectors full-sample /
+    detectors one-sided).
 
 Main panel (six sections):
     1. Price chart with bull/bear shading + news-active windows
-    2. Time-varying β_news with 95% CI + active-window flags
-    3. 4-bucket coefficient heatmap (5 panels: α, β_mkt, θ_FOMC, θ_SUE, θ_news)
+    2. Time-varying β_news with 95% CI (Kalman, one of the robustness detectors)
+    3. 4-bucket coefficient heatmap (5 panels: α, β_mkt, θ_FOMC, θ_SUE, θ_news);
+       cells resting on too few events are grey
     4. Pairwise Wald test table + Romano-Wolf q-values
-    5. Detector validation summary
-    6. Per-bucket sample sizes (warns if any < 100)
+    5. News-state validation summary
+    6. Per-bucket sample sizes and event counts (warns if any < 100 days)
 """
 from __future__ import annotations
 
@@ -30,12 +33,13 @@ import streamlit as st
 
 ROOT = Path(__file__).resolve().parent
 
-from pipeline.assemble import assemble_panel
+from pipeline.attention import attach_volume_state
 from pipeline.regime import RegimeParams, attach_regime
-from pipeline.features import attach_news_features, build_news_features, build_features_from_timeline
-from pipeline.detectors import detector_kalman, detector_granger, detector_bai_perron, ensemble
+from pipeline.features import RT_BURN_IN, attach_news_features, build_news_features, build_features_from_timeline
+from pipeline.detectors import ONE_SIDED_BURN_IN, attach_news_states, detector_kalman
 from pipeline.regression import run_regression, BUCKETS
 from pipeline.validation import validate_all
+from scripts.run_pipeline import load_panel, load_timeline
 
 st.set_page_config(page_title="Regime × News-State Explorer", layout="wide")
 sns.set_theme(style="whitegrid", context="notebook")
@@ -57,10 +61,14 @@ ma_window = st.sidebar.slider("DMA window", 50, 400, 200, step=10)
 drawdown = st.sidebar.slider("Drawdown threshold (enter bear)", 0.05, 0.30, 0.15, step=0.01)
 recovery = st.sidebar.slider("Recovery threshold (exit bear)", 0.05, 0.40, 0.20, step=0.01)
 
-st.sidebar.subheader("Detectors")
-granger_window = st.sidebar.slider("Granger window (days)", 30, 180, 60, step=10)
+st.sidebar.subheader("Detectors (robustness)")
+st.sidebar.caption("These affect only the two detector states, not the volume states.")
 granger_lags = st.sidebar.slider("Granger lags", 1, 10, 5)
-bp_min = st.sidebar.slider("Bai-Perron min segment", 30, 240, 60, step=10)
+# The F-test needs at least 4·lags + 2 days; round up to the slider step.
+granger_min = max(30, -(-(4 * granger_lags + 2) // 10) * 10)
+granger_window = st.sidebar.slider("Granger window (days)", granger_min, 180, 60, step=10)
+# The one-sided version needs three segments inside its burn-in.
+bp_min = st.sidebar.slider("Bai-Perron min segment", 30, ONE_SIDED_BURN_IN // 30 * 10, 60, step=10)
 smooth = st.sidebar.slider("Ensemble smoother window", 1, 21, 5, step=2)
 
 st.sidebar.subheader("News source")
@@ -78,6 +86,25 @@ if news_source == "csv":
         help="Path to your news corpus. See README for free sources."
     )
 
+st.sidebar.subheader("News state")
+# label -> (column suffix, what it is for)
+NEWS_STATES = {
+    "news volume (previous day)": ("_vol", "Main rule. Active if the stock's share of all GDELT articles on the "
+        "previous trading day was above the 80th percentile of the 60 days before it. "
+        "Known before the day's return and not based on returns or sentiment."),
+    "news volume (same day)": ("_same", "Descriptive. Same cut on the day's own volume. Large price moves create "
+        "news the same day, so this state partly selects days by the size of their return."),
+    "detectors, full-sample": ("", "Robustness, descriptive. Kalman, Granger and Bai-Perron vote. Days are active "
+        "where the return-news slope is significant over the whole history, so this state cannot test H4."),
+    "detectors, one-sided": ("_rt", "Robustness. The same three detectors, using only earlier days."),
+}
+state_choice = st.sidebar.radio("Label used in the regression", list(NEWS_STATES), index=0)
+suffix, state_note = NEWS_STATES[state_choice]
+volume_state = suffix in ("_vol", "_same")
+state_col = f"news_state{suffix}"
+st.sidebar.caption("The first is the main result. The second is descriptive. "
+                   "The two detector states are robustness checks.")
+
 run = st.sidebar.button("Recompute", type="primary")
 
 
@@ -86,25 +113,12 @@ run = st.sidebar.button("Recompute", type="primary")
 # ----------------------------------------------------------------------
 
 @st.cache_data(show_spinner=False)
-def _load_panel(ticker: str, start: str, end: str) -> pd.DataFrame:
-    panel_path = ROOT / "data" / "processed" / f"{ticker}_panel.parquet"
-    if not panel_path.exists():
-        assemble_panel(ticker, start, end, news_source="empty")
-    return pd.read_parquet(panel_path)
-
-
-@st.cache_data(show_spinner=False)
-def _load_news_panel(ticker: str, news_source: str, news_csv: str | None) -> pd.DataFrame:
+def _load_news_panel(ticker: str, start: str, end: str,
+                     news_source: str, news_csv: str | None) -> pd.DataFrame:
     """Score news, aggregate daily features, return base panel + features."""
-    base = _load_panel(ticker, start, end)
+    base, _ = load_panel(ticker, start, end)
     if news_source == "gdelt_timeline":
-        timeline_path = ROOT / "data" / "raw" / f"news_{ticker}_timeline.parquet"
-        if not timeline_path.exists():
-            from pipeline.news_loaders.gdelt_timeline import GdeltTimelineLoader
-            timeline = GdeltTimelineLoader().load(ticker, start, end)
-            timeline.to_parquet(timeline_path, index=False)
-        else:
-            timeline = pd.read_parquet(timeline_path)
+        timeline, _ = load_timeline(ticker, start, end)
         bundle = build_features_from_timeline(timeline)
     elif news_source == "csv" and news_csv:
         from pipeline.news import CsvNewsLoader
@@ -120,27 +134,22 @@ def _load_news_panel(ticker: str, news_source: str, news_csv: str | None) -> pd.
 
 
 @st.cache_data(show_spinner=False)
-def _attach_state(_panel: pd.DataFrame, ma: int, dd: float, rec: float,
-                  g_win: int, g_lags: int, bp: int, smo: int) -> tuple[pd.DataFrame, dict]:
-    p = attach_regime(_panel.copy(), RegimeParams(ma_window=ma, drawdown=dd, recovery=rec))
+def _attach_state(panel: pd.DataFrame, ticker: str, ma: int, dd: float, rec: float,
+                  g_win: int, g_lags: int, bp: int, smo: int,
+                  detectors: bool) -> tuple[pd.DataFrame, dict | None]:
+    p = attach_regime(panel, RegimeParams(ma_window=ma, drawdown=dd, recovery=rec))
+    p = attach_volume_state(p)
+    if not detectors:
+        return p, None
     rcol = f"ret_{ticker.lower()}"
-    A = detector_kalman(p[rcol], p["sent_innov"])
-    B = detector_granger(p[rcol], p["sent_innov"], window=g_win, lags=g_lags)
-    C = detector_bai_perron(p[rcol], p["sent_innov"], min_size=bp)
-    bundle = ensemble(A.active, B, C, smooth_window=smo)
-    p["news_state"] = bundle.news_state.astype(bool)
-    p["det_kalman"] = bundle.a.astype(int)
-    p["det_granger"] = bundle.b.astype(int)
-    p["det_bai_perron"] = bundle.c.astype(int)
+    p = attach_news_states(p, rcol, granger_window=g_win, granger_lags=g_lags,
+                           bp_min_size=bp, smooth_window=smo)
+    kalman = detector_kalman(p[rcol], p["sent_innov"])  # β path and SE for section 2
     diag = {
-        "kalman_sigma_eta": A.sigma_eta,
-        "kalman_sigma_eps": A.sigma_eps,
-        "kalman_active_n": int(bundle.a.sum()),
-        "granger_active_n": int(bundle.b.sum()),
-        "bp_active_n": int(bundle.c.sum()),
-        "ensemble_active_n": int(bundle.news_state.sum()),
-        "beta_smoothed": A.beta_smoothed,
-        "beta_se": A.beta_se,
+        "kalman_sigma_eta": kalman.sigma_eta,
+        "kalman_sigma_eps": kalman.sigma_eps,
+        "beta_smoothed": kalman.beta_smoothed,
+        "beta_se": kalman.beta_se,
     }
     return p, diag
 
@@ -153,20 +162,48 @@ st.title(f"Regime × News-State Explorer — {ticker}")
 st.caption("Single-stock conditional asset pricing per Tanishq Jain / DLQF research design v0.1")
 
 with st.spinner("Loading panel + news features…"):
-    base = _load_news_panel(ticker, news_source, news_csv_path)
+    try:
+        base = _load_news_panel(ticker, start, end, news_source, news_csv_path)
+    except Exception as exc:
+        st.error(f"Loading failed: {exc}")
+        st.stop()
     method = base.attrs.get("sentiment_method", "?")
 st.caption(f"Sentiment scoring method: **{method}** — news source: **{news_source}**")
 
+if volume_state and base["news_share"].notna().sum() == 0:
+    st.error("The volume states need GDELT's article counts, which this news source does not have. "
+             "Choose gdelt_timeline, or a detector state if you use article files.")
+    st.stop()
+
+enough_history = bool(base["sent_innov_rt"].notna().sum() > ONE_SIDED_BURN_IN)
+if not volume_state and not enough_history:
+    st.error(f"{int(base['has_news_data'].sum())} trading days have news data. The one-sided detectors "
+             f"use the first {RT_BURN_IN} to fit the sentiment model and the next "
+             f"{ONE_SIDED_BURN_IN} as detector history, so more are needed. "
+             "Choose another news source, a longer window or a volume state.")
+    st.stop()
+
 with st.spinner("Running regime + detectors…"):
-    panel, diag = _attach_state(base, ma_window, drawdown, recovery,
-                                granger_window, granger_lags, bp_min, smooth)
+    panel, diag = _attach_state(base, ticker, ma_window, drawdown, recovery,
+                                granger_window, granger_lags, bp_min, smooth, enough_history)
+
+if not panel[f"news_eligible{suffix}"].any():
+    st.error("No day has a defined news state in this window. Choose a longer one.")
+    st.stop()
 
 with st.spinner("Fitting 4-bucket regression…"):
     try:
-        result = run_regression(panel, ticker, hac_lags=5, rw_bootstrap=500)
+        result = run_regression(panel, ticker, hac_lags=5, rw_bootstrap=500, state_col=state_col)
     except Exception as exc:
         st.error(f"Regression failed: {exc}")
         st.stop()
+
+# Days with a defined label. The rest (no news data, or not enough history yet)
+# are not dormant days, and the regression leaves them out.
+sample = panel[panel[f"news_eligible{suffix}"]]
+st.caption(f"News state: **{state_choice}**. Labels defined: "
+           f"{sample.index.min().date()} to {sample.index.max().date()}.")
+st.caption(state_note)
 
 
 # ----------------------------------------------------------------------
@@ -179,7 +216,7 @@ close = panel[f"close_{ticker.lower()}"]
 ax.plot(close.index, close, color="tab:blue", lw=0.9, label=f"{ticker} close")
 ax.set_yscale("log")
 
-state = panel["news_state"].astype(int)
+state = panel[state_col].astype(int)
 trans = state.diff().fillna(state.iloc[0]).astype(int)
 ns_starts = state.index[trans == 1]
 ns_ends = state.index[trans == -1]
@@ -202,7 +239,7 @@ ax.scatter(fomc, close.loc[fomc], marker="v", color="tab:purple", s=14, label="F
 ax.scatter(earn, close.loc[earn], marker="o", color="tab:red", s=20, label="earnings", zorder=5)
 
 handles, labels = ax.get_legend_handles_labels()
-handles.append(mpatches.Patch(color="tab:orange", alpha=0.4, label="news-active"))
+handles.append(mpatches.Patch(color="tab:orange", alpha=0.4, label=f"news-active ({state_choice})"))
 handles.append(mpatches.Patch(color="tab:gray", alpha=0.4, label="bear regime"))
 ax.legend(handles=handles, loc="upper left")
 ax.set_title(f"{ticker} — log-rebased")
@@ -214,19 +251,25 @@ st.pyplot(fig, clear_figure=True)
 # ----------------------------------------------------------------------
 
 st.header("2 · Kalman time-varying β (sent_innov → return)")
-beta_s = diag["beta_smoothed"]
-beta_se = diag["beta_se"]
-ci_low = beta_s - 1.96 * beta_se
-ci_high = beta_s + 1.96 * beta_se
+st.caption("Part of the robustness detectors: the Kalman detector marks a day active where this interval "
+           "excludes zero. It does not decide the volume states. Smoothed over the full sample, "
+           "whichever news state is selected.")
+if diag is None:
+    st.info("Not enough news history to run the detectors in this window.")
+else:
+    beta_s = diag["beta_smoothed"]
+    beta_se = diag["beta_se"]
+    ci_low = beta_s - 1.96 * beta_se
+    ci_high = beta_s + 1.96 * beta_se
 
-fig, ax = plt.subplots(figsize=(13, 4.5))
-ax.fill_between(beta_s.index, ci_low, ci_high, color="tab:blue", alpha=0.20, label="95% CI")
-ax.plot(beta_s.index, beta_s, color="tab:blue", lw=1.0, label="β_t (smoothed)")
-ax.axhline(0, color="black", lw=0.7)
-ax.set_ylabel("β_news,t")
-ax.set_title(f"σ_η = {diag['kalman_sigma_eta']:.4g}   σ_ε = {diag['kalman_sigma_eps']:.4g}")
-ax.legend(loc="upper left")
-st.pyplot(fig, clear_figure=True)
+    fig, ax = plt.subplots(figsize=(13, 4.5))
+    ax.fill_between(beta_s.index, ci_low, ci_high, color="tab:blue", alpha=0.20, label="95% CI")
+    ax.plot(beta_s.index, beta_s, color="tab:blue", lw=1.0, label="β_t (smoothed)")
+    ax.axhline(0, color="black", lw=0.7)
+    ax.set_ylabel("β_news,t")
+    ax.set_title(f"σ_η = {diag['kalman_sigma_eta']:.4g}   σ_ε = {diag['kalman_sigma_eps']:.4g}")
+    ax.legend(loc="upper left")
+    st.pyplot(fig, clear_figure=True)
 
 
 # ----------------------------------------------------------------------
@@ -241,17 +284,28 @@ coef_table["bucket"] = pd.Categorical(coef_table["bucket"], categories=bucket_or
 families = ["alpha", "beta_mkt", "theta_fomc", "theta_sue", "theta_news"]
 fig, axes = plt.subplots(1, 5, figsize=(20, 4.5), sharey=True)
 for ax, fam in zip(axes, families):
-    sub = coef_table[coef_table["coef"] == fam].sort_values("bucket")
-    grid = sub.pivot(index="bucket", columns="coef", values="estimate")
-    annot = sub.apply(lambda r: f"{r['estimate']:.3g}\n(t={r['t']:.1f})", axis=1).to_frame()
-    annot.index = sub["bucket"]
-    annot.columns = [fam]
-    sns.heatmap(grid, annot=annot.values, fmt="", center=0, cmap="RdBu_r",
-                cbar=False, linewidths=0.5, ax=ax)
+    sub = coef_table[coef_table["coef"] == fam].set_index("bucket").reindex(bucket_order)
+    shown = sub["estimate"].where(sub["reliable"].astype(bool))
+    lim = shown.abs().max()
+    lim = lim if lim > 0 else 1.0  # also covers all-NaN
+    ax.set_facecolor("lightgrey")  # shows through where a cell is masked
+    sns.heatmap(shown.to_frame(fam), mask=shown.isna().to_frame(fam), cmap="RdBu_r",
+                vmin=-lim, vmax=lim, cbar=False, linewidths=0.5, ax=ax)
+    for i, (_, row) in enumerate(sub.iterrows()):
+        if pd.isna(row["estimate"]):
+            text = "not estimated"
+        else:
+            text = f"{row['estimate']:.3g}\n(t={row['t']:.1f})"
+        dark = pd.notna(shown.iloc[i]) and abs(shown.iloc[i]) > 0.6 * lim
+        ax.text(0.5, i + 0.5, text, ha="center", va="center", fontsize=10,
+                color="white" if dark else "dimgrey" if pd.isna(shown.iloc[i]) else "black")
     ax.set_xlabel("")
     ax.set_ylabel("")
     ax.set_title(fam)
 st.pyplot(fig, clear_figure=True)
+st.caption("Grey cells rest on too few events (counts in section 6) and should not be interpreted. "
+           "θ_FOMC is the response to a change in the target rate, positive = tightening, so a "
+           "negative value means the stock falls when rates rise.")
 
 
 # ----------------------------------------------------------------------
@@ -260,61 +314,79 @@ st.pyplot(fig, clear_figure=True)
 
 st.header("4 · Pairwise Wald tests + Romano-Wolf q-values")
 tab = result.pairs.copy()
+# NaN q-values (untestable pairs) compare False and get no star.
 tab["sig"] = tab["rw_qvalue"].map(lambda q: "***" if q < 0.001 else "**" if q < 0.01 else "*" if q < 0.05 else "")
-tab = tab[["coef", "bucket_a", "bucket_b", "diff", "se_diff", "t_stat", "p_value", "rw_qvalue", "sig"]]
+tab = tab[["coef", "bucket_a", "bucket_b", "diff", "se_diff", "t_stat", "p_value",
+           "rw_qvalue", "rw_qvalue_all", "sig", "testable"]]
 tab = tab.sort_values(["coef", "rw_qvalue"]).reset_index(drop=True)
 
 st.dataframe(
     tab.style.format({
         "diff": "{:+.4g}", "se_diff": "{:.4g}", "t_stat": "{:+.2f}",
-        "p_value": "{:.4f}", "rw_qvalue": "{:.4f}",
-    }),
+        "p_value": "{:.4f}", "rw_qvalue": "{:.4f}", "rw_qvalue_all": "{:.4f}",
+    }, na_rep="–"),
     height=420,
     use_container_width=True,
 )
-st.caption("`***` q < .001  `**` q < .01  `*` q < .05  (FWER controlled within each coefficient family)")
+st.caption("`***` q < .001  `**` q < .01  `*` q < .05, from `rw_qvalue` (FWER controlled within each "
+           "coefficient family). `rw_qvalue_all` controls it across all contrasts. "
+           "Pairs with too few events in either bucket are not tested and show –.")
 
 
 # ----------------------------------------------------------------------
 # Section 5 — Validation
 # ----------------------------------------------------------------------
 
-st.header("5 · Detector validation")
+def pct(x: float, digits: int = 0) -> str:
+    return "n/a" if pd.isna(x) else f"{x:.{digits}%}"
+
+
+st.header("5 · News-state validation")
 with st.spinner("Running validation battery…"):
     try:
-        report = validate_all(panel, panel["news_state"], ticker)
+        report = validate_all(panel, panel[state_col], ticker)
     except Exception as exc:
         st.warning(f"Validation skipped: {exc}")
         report = None
 
 if report is not None:
     cols = st.columns(5)
-    cols[0].metric("Earnings hit rate", f"{report.earnings_hit_rate:.0%}",
+    cols[0].metric("Earnings hit rate", pct(report.earnings_hit_rate),
                    help=f"{report.earnings_hit_n}/{report.earnings_total_n} large-CAR earnings days flagged within ±2 trading days. Target ≥ 70%.")
-    cols[1].metric("FOMC overlap", f"{report.fomc_overlap:.0%}", help="Fraction of FOMC days flagged news-active.")
-    cols[2].metric("Placebo active", f"{report.placebo_active_frac:.1%}",
-                   delta="should be ≈ 0%", delta_color="inverse")
-    cols[3].metric("Train active", f"{report.train_active_frac:.0%}")
-    cols[4].metric("Test active", f"{report.test_active_frac:.0%}")
+    cols[1].metric("FOMC overlap", pct(report.fomc_overlap), help="Fraction of FOMC days flagged news-active.")
+    cols[2].metric("Placebo active", pct(report.placebo_active_frac, 1),
+                   help="Mean over 20 shuffles of the sentiment series. Should be ≈ 0%.")
+    cols[3].metric("Train active", pct(report.train_active_frac))
+    cols[4].metric("Test active", pct(report.test_active_frac))
+    if volume_state:
+        st.caption("Placebo and train/test do not apply: the volume state is a fixed cut on article "
+                   "counts, with no fitted model to rerun. The 70% earnings target was set for the detectors.")
+    else:
+        st.caption("All five use the selected news state. Placebo and train/test rerun its detectors "
+                   "at their default settings, not the sidebar's.")
 
 
 # ----------------------------------------------------------------------
 # Section 6 — Bucket sample sizes
 # ----------------------------------------------------------------------
 
-st.header("6 · Per-bucket sample sizes")
+st.header("6 · Per-bucket sample sizes and event counts")
 bn = result.bucket_n.copy()
 fig, ax = plt.subplots(figsize=(8, 3))
 colors = ["tab:red" if u else "tab:blue" for u in bn["underidentified"]]
 ax.barh(bn["bucket"], bn["n"], color=colors, alpha=0.85)
-for i, (n, u) in enumerate(zip(bn["n"], bn["underidentified"])):
-    ax.text(n, i, f"  {n:,}" + ("  ⚠" if u else ""), va="center", fontsize=10)
+for i, row in enumerate(bn.itertuples()):
+    ax.text(row.n, i, f"  {row.n:,} days, {row.n_earnings} earnings, {row.n_fomc_moves} rate changes",
+            va="center", fontsize=9)
+ax.set_xlim(0, bn["n"].max() * 1.8)
 ax.axvline(100, color="black", lw=0.8, ls="--")
 ax.set_xlabel("trading days in bucket")
 st.pyplot(fig, clear_figure=True)
 if bn["underidentified"].any():
     bad = bn[bn["underidentified"]]["bucket"].tolist()
     st.warning(f"Under-identified buckets (n < 100): {', '.join(bad)} — coefficients in these cells are unreliable.")
+st.caption("θ_SUE is identified only by the earnings days in a bucket, and θ_FOMC only by the FOMC days "
+           "on which the target rate changed.")
 
 
 # ----------------------------------------------------------------------
@@ -322,6 +394,8 @@ if bn["underidentified"].any():
 # ----------------------------------------------------------------------
 
 st.divider()
-st.caption(f"n_obs = {result.n_obs:,}   R² = {result.r2:.4f}   "
-           f"detectors active: K={diag['kalman_active_n']}, G={diag['granger_active_n']}, "
-           f"BP={diag['bp_active_n']}, ensemble={diag['ensemble_active_n']}")
+active = f"active days ({state_choice}): {int(sample[state_col].sum()):,} of {len(sample):,}"
+if not volume_state:
+    active += (f" (K={panel[f'det_kalman{suffix}'].sum()}, G={panel[f'det_granger{suffix}'].sum()}, "
+               f"BP={panel[f'det_bai_perron{suffix}'].sum()})")
+st.caption(f"n_obs = {result.n_obs:,}   R² = {result.r2:.4f}   {active}")

@@ -1,7 +1,10 @@
-# News Data Pipeline — Design Document
+# How the news data is handled
+
+This is the detailed method document, for anyone who wants to check or rebuild the pipeline. For the short version, start
+with the [README](../README.md).
 
 **Author**: TJ
-**Status**: Draft for review (revised after Kaggle/FNSPID failed for AAPL)
+**Status**: Revised 2026-12-24. The default source is now the GDELT daily timeline; the article-level route described in §3.1, §7 and §9 is an alternative. See §1.1.
 **Scope**: How raw news articles become features in the 4-bucket conditional regression of §3.3 of the research design
 
 ---
@@ -13,6 +16,24 @@
 | Source | Coverage | Setup | What we get |
 |---|---|---|---|
 | **GDELT 2.0 DOC API** | **2017-01-01 → present** | None — public REST, no auth, no API key | Real news articles matching company queries. Returns title, URL, source, language, country, tone score per article. |
+
+### 1.1 Default route — daily timeline
+
+`pipeline/news_loaders/gdelt_timeline.py` makes two requests per ticker:
+`TimelineTone` (daily mean tone) and `TimelineVolRaw` (daily article count). No
+article-level scoring is needed, and `dispersion` and `novelty` are not available.
+
+- **Query.** Company names, plus the bare ticker only where it is unambiguous. A
+  ticker with no company name on file raises an error.
+- **Dates.** Daily bins are stamped 00:00 UTC and keep that calendar date. Before
+  2026-12-24 they were converted to New York time, which moved each bin to the
+  previous day and paired returns with the next day's news. The UTC day ends at
+  19:00 or 20:00 New York time, so day *t* includes some after-close news.
+- **Non-trading days.** Weekend and holiday news moves to the next trading day,
+  whose return can react to it. Volume is summed and tone is volume-weighted
+  (`pipeline/features.py::to_trading_days`).
+- **Rate limit.** One request at a time across all threads, 12 seconds apart.
+  Replies are cached in `data/raw/gdelt_responses/`.
 
 ### Why GDELT-only after dropping Kaggle and FNSPID
 
@@ -42,7 +63,7 @@ Dense, real, multi-source coverage. Confirmed working.
 - **Pre-2017**: GDELT 2.0 DOC API does not support queries before 2017-01-01 (returns "Invalid query start date" for older dates). Pre-2017 backfill would require GDELT 1.0 via BigQuery (separate setup).
 - **Post-2017**: continuous through present.
 
-For v1 we accept the truncated panel (2017-2025 instead of 2010-2025). Phase 2/3 results are still meaningful — 8 years × ~252 trading days = ~2,000 observations per stock, plenty for the 4-bucket regression.
+For v1 we accept the shorter regression sample (2017-2025 instead of 2010-2025): 2,261 trading days for AAPL, less the few lost to the AR(5) lags and to gaps in GDELT. The main news state needs 40 days of history, so its first label is 2017-03-03. The one-sided detector state needs about two years, so its sample is shorter. The number of days is not the binding limit: θ_SUE and θ_FOMC depend on how many earnings days and rate changes each bucket holds (§6).
 
 ---
 
@@ -112,48 +133,89 @@ sent_innov_{2024-05-02} = sent_t − E[sent_t | sent_{t-1..t-5}, vol_{t-1..t-5}]
                         ≈ +0.67  (a large positive surprise)
 ```
 
+Lags are trading days. There are two versions. `sent_innov` uses coefficients fitted on the full sample and is used with the volume states and the full-sample detector state. `sent_innov_rt` (`compute_sent_innov_rt()`) refits them every 21 days on earlier days only, starting after 252 days, and goes with the one-sided detector state.
+
 **This is the proper RHS variable for regression.** Raw `sent_t` is never used (per design doc §3.1) — it's autocorrelated and includes reactive content.
+
+Earnings follow the same logic. AAPL reports after the close, so the 2024-05-02 announcement is dated to 2024-05-03, the first return that can react to it (`pipeline/earnings.py::align_to_reaction_day`).
 
 **Step 5 — Bucket assignment**
 - Regime indicator (from SPY only, `pipeline/regime.py`): `is_bull = True`
-- News-state ensemble (`pipeline/detectors.py`): all 3 detectors flag this day → `news_state = active`
-- → **bucket = `bull_active`**
+- News state (`pipeline/attention.py`): news volume on the previous trading day, 2024-05-01, was not abnormal → `news_state_vol = False`
+- → **bucket = `bull_dormant`**. The heavy coverage of 2024-05-02 makes the next day, 2024-05-03, `bull_active`
 
 **Step 6 — Regression contribution**
-The day's row enters the 4-bucket OLS spec, contributing to `α_{bull,active}`, `β_mkt_{bull,active}`, `θ_FOMC_{bull,active}`, `θ_SUE_{bull,active}`, and `θ_news_{bull,active}` via the interaction terms.
+The day's row enters the 4-bucket OLS spec, contributing to `α_{bull,dormant}`, `β_mkt_{bull,dormant}` and `θ_news_{bull,dormant}` via the interaction terms (and to `θ_FOMC` or `θ_SUE` on days with a rate change or an earnings surprise). In this example the earnings surprise enters on the 2024-05-03 row, in `bull_active`.
 
 ### 3.2 Day with no news (e.g., AAPL 2024-06-04)
 
-If GDELT returns zero AAPL articles for that day:
+If GDELT reports a day with zero AAPL articles (a day with no record at all is a gap in the source, see §8):
 
 | feature | value |
 |---|---|
 | `vol` | 0 |
 | `sent` | 0 (zero-fill, neutral) |
-| `dispersion` | 0 |
-| `novelty` | 0 |
-| `sent_innov` | 0 (no innovation when there's no signal) |
+| `sent_innov` | 0 minus the tone predicted from the previous five days |
 
-- Bucket: probably `bull_dormant`
-- Contributes to baseline-state alpha and market beta
+- Bucket: decided by the regime and the previous day's news volume, like any other day. A day with no news of its own can still be news-active
 
 ---
 
-## 4. Detectors — how news_state is determined
+## 4. How news_state is determined
 
-(Unchanged from previous spec, already implemented.) Three independent detectors, 2-of-3 ensemble, 5-day median smoother.
+### 4.1 Main rule — abnormal news volume
+
+Fixed in [`NEWS_STATE_RULE.md`](NEWS_STATE_RULE.md) before it was run; code in `pipeline/attention.py`.
+
+1. Attention = articles about the stock / all articles GDELT monitored that day (`news_share`). Weekend and holiday articles count towards the next trading day in both.
+2. Attention on day *s* is abnormal if it is above the 80th percentile of the stock's own previous 60 trading days (at least 40 observed).
+3. Day *t* is news-active if attention on day *t*-1 was abnormal (`news_state_vol`). Days without enough history are left out (`news_eligible_vol`), not called dormant.
+
+| Choice | Reason |
+|---|---|
+| Volume, not the detectors | the corrected detectors mark 89.1% of labelled days active for AAPL and 99.7% for JPM (full-sample), which leaves too few dormant days. They ask whether a return–news relationship exists, not whether there is more news than usual |
+| Previous day | a large price move creates news the same day, so same-day volume partly selects days by the size of their return |
+| Share of all articles | growth in GDELT's coverage cancels out |
+| 80th percentile, 60 days | a top-fifth cut leaves enough days in both states; the window spans one earnings season |
+| No returns, no sentiment, no smoothing | the state is not selected on the return–news slope, so H4 is a fair test |
+
+The same cut on day *t*'s own attention is stored as `news_state_same`. It is descriptive only.
+
+The placebo and train/test checks in `pipeline/validation.py` are n/a for both volume states, since no model is fitted. Earnings and FOMC overlap apply to all states.
+
+Under this rule 21% to 24% of labelled days are active in the eight stocks run so far (AAPL, JPM, JNJ, GOOGL, NFLX, DIS, HD, NKE). No pre-stated test (H1–H4) is significant for any of them; H3 cannot be tested, and H2 and the bear half of H4 only for HD, because bear_active has fewer than 100 days elsewhere. Numbers are in [`CHANGELOG.md`](CHANGELOG.md) under 2026-12-24. The 55-stock pooled test is in [`POOLED_RESULTS.md`](POOLED_RESULTS.md).
+
+### 4.2 Robustness check — the three detectors
+
+Three detectors, 2-of-3 ensemble, 5-day median smoother. `attach_news_states` produces two versions of the label.
+
+**Full-sample (`news_state`)** — the rules in the table below. The label for day *t* uses day *t* and later days.
 
 | Detector | What it asks | Active rule |
 |---|---|---|
 | **A. Kalman TV-β** | Is the smoothed 95% CI on β_t excluding zero? | CI excludes 0 |
 | **B. Rolling Granger** | Do lagged `sent_innov` terms add predictive power? | F-test p < 0.05 in 60-day window centered at t |
-| **C. Bai-Perron** | Are we inside a regime segment with significant β? | `\|β_seg\| > 1.96 · SE(β_seg)` |
+| **C. Bai-Perron** | Are we inside a segment of the return–news regression with significant β? | `\|β_seg\| > 1.96 · SE(β_seg)` |
+
+Estimation: the Kalman variances come from a grid search on the concentrated likelihood. The Bai-Perron breaks are the exact least-squares segmentation of r = α + β·sent_innov, with a minimum segment of 60 days and a BIC penalty of 3 · log(n) · residual variance per segment.
+
+**One-sided (`news_state_rt`)** — the same three questions on `sent_innov_rt`, using only days before *t*:
+
+| Detector | One-sided version |
+|---|---|
+| **A. Kalman TV-β** | 95% interval of the one-step-ahead β; variances re-estimated yearly on past data |
+| **B. Rolling Granger** | F-test on the 60 days ending the day before *t* |
+| **C. Bai-Perron** | state of the latest segment in the past 756 days, re-estimated every 21 days |
+
+The smoother is a trailing 5-day median. The detectors need 252 days of `sent_innov_rt`, which itself needs 252 days of news, so the first label comes about two years after the news data starts (January 2019 for AAPL). Cutting the real AAPL sample at an earlier date changes none of the labels before the cut.
+
+**What they can show.** Full-sample labels mark days where the return–news slope is significant, so θ_news is larger on active days partly by construction. They are descriptive and cannot test H4. The one-sided label can, and serves as a check on the main rule.
 
 ---
 
 ## 5. Regime indicator — bull/bear from SPY
 
-(Unchanged, already implemented.) 200-DMA + 15% drawdown rule, 20% recovery + above-MA exit. Picks up all 5 historical bear episodes 2010-2025.
+200-DMA + 15% drawdown rule, 20% recovery + above-MA exit. The label is lagged one day: day *t* uses SPY closes up to *t*-1, so the fall that starts a bear market is not itself in the bear bucket. The rule finds 5 bear episodes in 2010-2025.
 
 ---
 
@@ -169,11 +231,21 @@ regime
        bear   bear_active     bear_dormant
 ```
 
-20 conditional coefficient estimates per stock plus 3 control loadings (SMB, HML, MOM). Pairwise Wald tests across buckets get FWER-controlled q-values via Romano-Wolf stepdown bootstrap.
+20 conditional coefficient estimates per stock plus 3 control loadings (SMB, HML, MOM). Coefficients with no event in a bucket are left out.
+
+Pairwise Wald tests across buckets get Romano-Wolf stepdown q-values. The null distribution comes from a studentized block wild bootstrap: regressors are held fixed, residuals are sign-flipped in blocks of 10 days, the model is refit, and each contrast is divided by its own HAC standard error. `rw_qvalue` controls the family-wise error rate within a coefficient family, `rw_qvalue_all` across all tested pairs of the stock.
+
+**Reliability.** θ_SUE is identified only by earnings days and θ_FOMC only by FOMC days on which the target rate changed. A coefficient is flagged `reliable = False` if its bucket has fewer than 100 days or, for these two, fewer than 10 such events. Pairs that include one are not tested and have no p- or q-value.
+
+**Sign of θ_FOMC.** `mp_surprise` is the change in the federal funds target, positive = tightening. A negative θ_FOMC means the stock falls when rates rise. Weekend announcements (2020-03-15) are dated to the next trading day.
+
+**News regressor.** θ_news uses `sent_innov` with the volume states and the full-sample detector state, and `sent_innov_rt` with the one-sided detector state.
 
 ---
 
-## 7. Ingestion plan — small window first, then full backfill
+## 7. Ingestion plan (article-level route) — small window first, then full backfill
+
+The default timeline route needs none of this: run `python scripts/run_pipeline.py --ticker AAPL`.
 
 **Phase 2a — Small window validation (~1 hour)**
 Build minimal `GdeltDocLoader`, fetch AAPL 2024-01-01 → 2025-12-31, run full Phase 2/3 pipeline. Confirms the methodology produces sensible results on real news before investing in the full loader.
@@ -200,26 +272,24 @@ python -m pipeline.detectors AAPL
 python -m pipeline.regression AAPL
 ```
 
-For S&P 500 scaling later, wrap in a per-ticker loop. Fetch can run in parallel up to GDELT's rate limit (1 req per 5s shared across all queries).
+For S&P 500 scaling, use the timeline route. GDELT's rate limit is shared across all queries, so fetching does not speed up with more workers.
 
 ---
 
 ## 8. Filling / handling gaps
 
 ### Within a single ticker, single day
-Already covered: zero-fill all news features when no articles exist. The methodology routes those rows to the `dormant` bucket.
+A trading day for which the source has no record, and no weekend news to carry forward, stays NaN and is left out: a gap in the source is not neutral news. Because of the five lags, the innovation is also missing for the next five trading days.
 
 ### Pre-2017 panel rows
-GDELT doesn't cover pre-2017. The pipeline still runs for 2010-2016 panel rows but `news_state = dormant` for all of them (no news input → all detectors inactive). Effectively the regression uses 2010-2016 only as `dormant`-bucket contributions, then 2017-2025 contributes to all four buckets.
+GDELT doesn't cover pre-2017. No data is not the same as no news, so these rows are not dormant: `has_news_data` is False, `sent_innov` is NaN, and `news_eligible` is False. The detectors, the validation checks and the regression leave them out. The panel still starts in 2010 because the regime indicator needs a 200-day average and a running peak before 2017.
 
-This biases the dormant-bucket coefficients toward early-sample dynamics. If that's a concern we can either:
-- Truncate the panel start to 2017-01-01 (cleaner, smaller sample)
-- Or backfill pre-2017 with GDELT 1.0 via BigQuery (requires GCP setup)
+Before 2026-12-24 these rows were counted as dormant, which filled the dormant buckets with 2010-2016 data.
 
-For v1: truncate to 2017-2025 as default; the design doc's ICAIF target supports this — the methodology is novel regardless of window length.
+A pre-2017 backfill would need GDELT 1.0 via BigQuery (requires GCP setup).
 
 ### Year coverage check before regression
-Before running regression, the assembler reports per-bucket sample sizes. Any bucket with `n < 100` is flagged as under-identified and its coefficients are reported with a warning. Already implemented in `pipeline/regression.py::bucket_counts()`.
+The regression reports per-bucket sample sizes. Any bucket with `n < 100` is flagged as under-identified, and its coefficients are marked unreliable and not tested. Earnings and rate-change counts are reported alongside. Already implemented in `pipeline/regression.py::bucket_counts()`.
 
 ---
 
@@ -227,15 +297,12 @@ Before running regression, the assembler reports per-bucket sample sizes. Any bu
 
 | Component | Status | Estimated time |
 |---|---|---|
-| `pipeline/news_loaders/gdelt_doc.py` (minimal v1, small window) | not built | 1 hr |
-| `pipeline/news_loaders/gdelt_doc.py` (full v2, pagination + retry) | not built | 4-6 hrs |
-| `scripts/fetch_gdelt_news.py` CLI wrapper | not built | 30 min |
-| Update `pipeline/news.py` to register `GdeltDocLoader` | not built | 15 min |
-
-**v1 path (small window)**: ~1.5 hrs of engineering, ~5 min fetch.
-**v2 path (full window)**: ~5 hrs of engineering, ~4-8 hrs wall-clock fetch.
-
-The methodology code (Phases 1-3) is already done and tested; this is purely the data plumbing.
+| `pipeline/news_loaders/gdelt_timeline.py` (default route) | built | — |
+| `pipeline/news_loaders/gdelt_doc.py` (v1, retry, 250 articles per day) | built | — |
+| `scripts/fetch_gdelt_news.py` CLI wrapper | built | — |
+| `pipeline/news_loaders/gdelt_doc.py` (v2, sub-day pagination) | not built | 4-6 hrs |
+| Register `GdeltDocLoader` in `pipeline/news.py` | not built | 15 min |
+| Company-name table for the S&P 500 | not built | ~1 hr |
 
 ---
 
@@ -246,16 +313,16 @@ GDELT is open data under [GDELT's terms of use](https://www.gdeltproject.org/abo
 > **News data**:
 > - GDELT Project, GDELT 2.0 DOC API. https://www.gdeltproject.org/
 
-The repo ships fetch scripts; data is gitignored under `data/raw/`. Reproducibility: anyone with internet access can rerun `fetch_gdelt_news.py` and get the same data.
+The repo ships fetch scripts; data is gitignored under `data/raw/`. Reproducibility: anyone with internet access can rerun `scripts/run_pipeline.py`. GDELT may revise its index, so small differences are possible.
 
 ---
 
 ## 11. Open questions for review
 
-1. **Truncate panel to 2017-2025 or backfill pre-2017?** v1 default is truncate. Backfilling needs GDELT 1.0 via BigQuery (~10 min user setup, ~4 hrs additional engineering). We can defer that decision to v2.
+1. **Backfill pre-2017?** The v1 default is no: days before 2017 are left out of the regression. Backfilling needs GDELT 1.0 via BigQuery (~10 min user setup, ~4 hrs additional engineering). We can defer that decision to v2.
 2. **GDELT query construction**: `("Apple Inc" OR AAPL) sourcelang:eng` is the working baseline. Should we add `sourcecountry:US` to focus on US press? Trade-off: drops international coverage that might matter for AAPL's global supply chain stories.
 3. **Source quality filter**: do we whitelist (reuters.com, bloomberg.com, cnbc.com, wsj.com, marketwatch.com, ft.com, yahoo.com, ...) or accept all sources GDELT returns? Whitelist gives cleaner sentiment but loses long-tail coverage that might be informative.
 4. **Handle the 250-record cap**: when AAPL has >250 articles per day (common in 2017-2018), we paginate by sub-day windows. v1 will cap at 250 (lose density on the busiest days); v2 paginates fully.
 5. **Rate-limit pacing**: I'll start at 7s between requests (safety margin over 5s minimum). If GDELT throttles harder, we back off. If they're lenient, we can speed up.
 
-Open for your edits before we start coding the loader.
+Items 2-5 concern the article-level route.

@@ -14,8 +14,19 @@ with HAC (Newey-West, lags=5) covariance. Then performs all pairwise Wald
 tests of H₀: coef^j_{k,n} = coef^j_{k',n'} for each of the five RHS
 coefficients j ∈ {α, β_mkt, θ_FOMC, θ_SUE, θ_news} across the four
 buckets {(bull,active), (bull,dormant), (bear,active), (bear,dormant)}
-— C(4,2) × 5 = 30 tests per stock — and applies a stepdown
-Romano-Wolf bootstrap correction for FWER control.
+— C(4,2) × 5 = 30 tests per stock — and applies a Romano-Wolf stepdown
+correction for FWER control, using a studentized moving-block wild bootstrap.
+
+Reading the coefficients:
+
+* ``mp_surprise`` is positive for tightening, so θ_FOMC < 0 means the stock
+  falls when rates rise.
+* θ_news under the full-sample ``news_state`` is partly selected on: days are
+  labelled active because the return–news slope is significant there, so an
+  active–dormant gap is partly built in. Use ``state_col="news_state_rt"``
+  (labels from past data only) to test that gap.
+* θ_FOMC and θ_SUE rest on a handful of event days per bucket. Coefficients
+  with too few are flagged ``reliable=False`` and are not tested.
 
 Outputs: ``RegressionResult`` with the fitted model, coefficient table,
 pairwise Wald table (with RW-adjusted q-values), and per-bucket sample
@@ -23,14 +34,14 @@ sizes for under-identification warnings.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import combinations
 from pathlib import Path
-from typing import Sequence
 
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.stats import norm
 
 # ---- Bucket definitions -------------------------------------------------
 
@@ -51,68 +62,108 @@ INTERACTION_VARS: dict[str, str] = {
 
 CONTROL_VARS: list[str] = ["smb", "hml", "mom"]
 
+# News state → column marking the days on which that state is defined.
+ELIGIBLE_COL: dict[str, str] = {
+    "news_state":    "news_eligible",
+    "news_state_rt": "news_eligible_rt",
+    "news_state_vol":  "news_eligible_vol",
+    "news_state_same": "news_eligible_same",
+}
 
-def _bucket_dummies(panel: pd.DataFrame) -> pd.DataFrame:
-    """Return a frame with one boolean column per bucket name."""
+# Families identified by event days → their count column in ``bucket_counts``.
+EVENT_COUNTS: dict[str, str] = {
+    "theta_fomc": "n_fomc_moves",
+    "theta_sue":  "n_earnings",
+}
+
+MIN_EVENTS = 10         # event days a bucket needs for θ_FOMC / θ_SUE
+MIN_BUCKET_DAYS = 100   # days a bucket needs for any coefficient
+MAX_ABS_SUE = 1.0       # earnings days with a larger surprise are left out
+
+
+def _bucket_dummies(panel: pd.DataFrame, state_col: str = "news_state") -> pd.DataFrame:
+    """Return a frame with one 0/1 column per bucket name."""
     out = pd.DataFrame(index=panel.index)
+    active = panel[state_col].astype(bool)
     for k, n in BUCKETS:
-        col = f"D_{k}_{n}"
-        if n == "active":
-            mask = panel["news_state"].astype(bool)
-        else:
-            mask = ~panel["news_state"].astype(bool)
-        if k == "bull":
-            mask = mask & panel["is_bull"].astype(bool)
-        else:
-            mask = mask & panel["is_bear"].astype(bool)
-        out[col] = mask.astype(int)
+        mask = (active if n == "active" else ~active) & panel[f"is_{k}"].astype(bool)
+        out[f"D_{k}_{n}"] = mask.astype(int)
     return out
 
 
-def build_design(panel: pd.DataFrame, ticker: str) -> tuple[pd.Series, pd.DataFrame, list[str], list[str]]:
+def _with_news_regressor(panel: pd.DataFrame, state_col: str) -> pd.DataFrame:
+    """The one-sided state goes with the one-sided innovation."""
+    if state_col.endswith("_rt") and "sent_innov_rt" in panel.columns:
+        return panel.assign(sent_innov=panel["sent_innov_rt"])
+    return panel
+
+
+def _eligible_days(panel: pd.DataFrame, state_col: str) -> pd.Series:
+    """Days with a defined news state and a defined regime (not warm-up).
+
+    Earnings days with |SUE| > MAX_ABS_SUE are left out whole: SUE divides by
+    expected EPS, so it explodes when that is near zero.
+    """
+    ok = panel[state_col].notna()
+    elig = ELIGIBLE_COL.get(state_col)
+    if elig in panel.columns:
+        ok &= panel[elig].eq(True)
+    if "sue" in panel.columns:
+        ok &= ~(panel["sue"].abs() > MAX_ABS_SUE)
+    return ok & (panel["is_bull"].eq(True) | panel["is_bear"].eq(True))
+
+
+def build_design(panel: pd.DataFrame, ticker: str,
+                 state_col: str = "news_state") -> tuple[pd.Series, pd.DataFrame, list[str], list[str]]:
     """Construct (y, X, bucket_names, coefficient_names_in_X) for the 4-bucket spec.
 
     ``sue_filled`` zero-fills missing SUE so non-event days don't drop from the
     sample (the dummy structure ensures the SUE term only contributes on
     earnings days anyway via the contemporaneous value).
+
+    ``y.index`` is the estimation sample: days without news data, ineligible
+    days and regime warm-up are gone. Columns the sample can't identify (no
+    event, or no day, in that bucket) are left out of X.
     """
-    df = panel.copy()
+    needed = ["mkt_rf", "smb", "hml", "mom", "mp_surprise", "sent_innov", state_col, "is_bull", "is_bear"]
+    for c in needed:
+        if c not in panel.columns:
+            raise KeyError(f"panel missing required column: {c}")
+
+    df = panel.loc[_eligible_days(panel, state_col)].copy()
     df["sue_filled"] = df.get("sue", pd.Series(0.0, index=df.index)).fillna(0.0)
     df["_one"] = 1.0
-
-    needed = ["mkt_rf", "smb", "hml", "mom", "mp_surprise", "sent_innov", "news_state", "is_bull", "is_bear"]
-    for c in needed:
-        if c not in df.columns:
-            raise KeyError(f"panel missing required column: {c}")
 
     rcol = f"ret_{ticker.lower()}"
     excol = f"excess_ret_{ticker.lower()}"
     if excol not in df.columns:
         df[excol] = df[rcol] - df["rf"]
 
-    dummies = _bucket_dummies(df)
-    df = df.join(dummies)
+    df = df.join(_bucket_dummies(df, state_col))
 
-    X_cols: list[str] = []
     parts: list[pd.Series] = []
     for name, src in INTERACTION_VARS.items():
         for k, n in BUCKETS:
-            d_col = f"D_{k}_{n}"
-            interaction = df[src] * df[d_col]
-            col = f"{name}__{k}_{n}"
-            interaction.name = col
-            parts.append(interaction)
-            X_cols.append(col)
-
+            interaction = df[src] * df[f"D_{k}_{n}"]
+            parts.append(interaction.rename(f"{name}__{k}_{n}"))
     for c in CONTROL_VARS:
         parts.append(df[c].rename(c))
-        X_cols.append(c)
 
-    X = pd.concat(parts, axis=1)
+    X = pd.concat(parts, axis=1).astype(float)
     y = df[excol]
+    valid = X.notna().all(axis=1) & y.notna()
+    y, X = y.loc[valid], _drop_unidentified(X.loc[valid])
+    return y, X, [f"{k}_{n}" for k, n in BUCKETS], list(X.columns)
 
-    valid = X.dropna().index.intersection(y.dropna().index)
-    return y.loc[valid], X.loc[valid], [f"{k}_{n}" for k, n in BUCKETS], X_cols
+
+def _drop_unidentified(X: pd.DataFrame) -> pd.DataFrame:
+    """Drop all-zero columns, then any that are collinear with earlier ones."""
+    X = X.loc[:, (X != 0).any()]
+    if len(X) < X.shape[1]:
+        return X  # too short to fit; run_regression raises
+    scaled = X.to_numpy() / np.linalg.norm(X.to_numpy(), axis=0)
+    r = np.linalg.qr(scaled, mode="r")
+    return X.loc[:, np.abs(np.diag(r)) > 1e-8]
 
 
 def fit_hac(y: pd.Series, X: pd.DataFrame, lags: int = 5) -> sm.regression.linear_model.RegressionResultsWrapper:
@@ -123,160 +174,191 @@ def fit_hac(y: pd.Series, X: pd.DataFrame, lags: int = 5) -> sm.regression.linea
 
 # ---- Pairwise Wald + Romano-Wolf ----------------------------------------
 
-def _coef_index(X_cols: list[str], coef_name: str, bucket: str) -> int:
-    target = f"{coef_name}__{bucket}"
-    return X_cols.index(target)
+def _contrast(X_cols: list[str], coef: str, a: str, b: str) -> np.ndarray | None:
+    """Row vector for coef_a − coef_b, or None if either side isn't in X."""
+    ca, cb = f"{coef}__{a}", f"{coef}__{b}"
+    if ca not in X_cols or cb not in X_cols:
+        return None
+    r = np.zeros(len(X_cols))
+    r[X_cols.index(ca)] = 1.0
+    r[X_cols.index(cb)] = -1.0
+    return r
 
 
-def pairwise_wald(res, X_cols: list[str], bucket_names: list[str]) -> pd.DataFrame:
+def pairwise_wald(res, X_cols: list[str], bucket_names: list[str], coefs: pd.DataFrame) -> pd.DataFrame:
     """All C(4,2) pairwise Wald tests for each of the 5 coefficient families.
 
     Returns a long DataFrame with columns
-    [coef, bucket_a, bucket_b, diff, se_diff, t_stat, p_value].
+    [coef, bucket_a, bucket_b, diff, se_diff, t_stat, p_value, testable].
+    ``testable`` needs both sides reliable in ``coefs``; otherwise p is NaN.
     """
     beta = res.params.to_numpy()
     cov = res.cov_params().to_numpy()
+    reliable = coefs.set_index(["coef", "bucket"])["reliable"]
     rows = []
     for coef in INTERACTION_VARS:
         for a, b in combinations(bucket_names, 2):
-            ia = _coef_index(X_cols, coef, a)
-            ib = _coef_index(X_cols, coef, b)
-            R = np.zeros(len(beta))
-            R[ia] = 1.0
-            R[ib] = -1.0
-            diff = float(R @ beta)
-            var = float(R @ cov @ R)
-            if var <= 0:
-                t_stat = np.nan
-                p = np.nan
-            else:
-                se = np.sqrt(var)
-                t_stat = diff / se
-                from scipy.stats import norm
-                p = 2 * (1 - norm.cdf(abs(t_stat)))
+            diff = se = t_stat = np.nan
+            r = _contrast(X_cols, coef, a, b)
+            if r is not None:
+                diff = float(r @ beta)
+                var = float(r @ cov @ r)
+                if var > 0:
+                    se = var ** 0.5
+                    t_stat = diff / se
+            testable = bool(reliable[coef, a] and reliable[coef, b] and np.isfinite(t_stat))
             rows.append({
                 "coef": coef,
                 "bucket_a": a,
                 "bucket_b": b,
                 "diff": diff,
-                "se_diff": (var ** 0.5) if var > 0 else np.nan,
+                "se_diff": se,
                 "t_stat": t_stat,
-                "p_value": p,
+                "p_value": 2 * norm.sf(abs(t_stat)) if testable else np.nan,
+                "testable": testable,
             })
     return pd.DataFrame(rows)
 
 
-def romano_wolf(p_values: np.ndarray, t_stats: np.ndarray, R_block: np.ndarray, beta: np.ndarray, cov: np.ndarray,
+def bootstrap_t(X: np.ndarray, resid: np.ndarray, R: np.ndarray, est: np.ndarray, lags: int = 5, block_len: int = 10,
                 B: int = 1000, seed: int = 7) -> np.ndarray:
-    """Romano-Wolf stepdown bootstrap for FWER control on the family of |t|-stats.
+    """|t| of each contrast (rows of R) in B block wild bootstrap samples, shape (K, B).
 
-    We bootstrap from the joint asymptotic distribution of ``R_block @ beta``
-    under H₀ (multivariate normal centered at zero with covariance
-    ``R_block @ cov @ R_block.T``), compute the max |t|-stat across each
-    bootstrap draw, and use that null distribution to get a stepdown p-value
-    for each test ordered by descending |t|. Returns adjusted q-values aligned
-    to the original ``p_values`` order.
+    X is held fixed. For each contrast the null (R β = 0) is imposed: residuals
+    come from the fit restricted to it. ``est`` is R β̂. Each contiguous block of
+    residuals gets one Rademacher sign, with a random block offset per
+    replication; the model is refit and the contrast divided by its own HAC SE.
+    All contrasts share the same draws.
+
+    Unrestricted residuals are close to zero on high-leverage days, which makes
+    p-values far too small when one or two events carry a coefficient.
+    """
+    rng = np.random.default_rng(seed)
+    n = len(resid)
+    P = np.linalg.pinv(X)              # (k, n); β̂ = P y
+    Z = P.T @ R.T                      # (n, K); R β̂ = Z' y
+    ZZ = [Z[l:] * Z[:n - l] for l in range(lags + 1)]
+    # Restricted residuals, one column per contrast.
+    E0 = resid[:, None] + Z * (est / (Z * Z).sum(axis=0))
+    row = np.arange(n)[:, None]
+    out = []
+    for lo in range(0, B, 250):        # chunks keep memory small
+        b = min(250, B - lo)
+        signs = rng.choice([-1.0, 1.0], size=(n // block_len + 2, b))
+        block = (row + rng.integers(block_len, size=b)) // block_len
+        w = np.take_along_axis(signs, block, axis=0)
+        t = np.empty((Z.shape[1], b))
+        for k in range(Z.shape[1]):
+            e = E0[:, [k]] * w
+            u = e - X @ (P @ e)        # refitted residuals
+            # Bartlett HAC variance of Σ_t z_t u_t
+            var = ZZ[0][:, k] @ (u * u)
+            for l in range(1, lags + 1):
+                var += 2 * (1 - l / (lags + 1)) * (ZZ[l][:, k] @ (u[l:] * u[:n - l]))
+            t[k] = np.abs(Z[:, k] @ e) / np.sqrt(var)
+        out.append(t)
+    return np.concatenate(out, axis=1)
+
+
+def romano_wolf(t_stats: np.ndarray, boot_t: np.ndarray) -> np.ndarray:
+    """Romano-Wolf stepdown adjusted p-values for one family of contrasts.
+
+    ``boot_t`` is the (K, B) output of ``bootstrap_t``. Hypotheses are taken in
+    order of descending |t|; each is compared with the max bootstrap |t| over
+    those not yet stepped past, and p-values are kept non-decreasing.
 
     See Romano & Wolf (2005) "Stepwise Multiple Testing as Formalized Data Snooping".
     """
-    rng = np.random.default_rng(seed)
-    K = R_block.shape[0]
-    Sigma = R_block @ cov @ R_block.T
-    # Symmetrize + jitter for numerical PD
-    Sigma = 0.5 * (Sigma + Sigma.T)
-    Sigma = Sigma + 1e-10 * np.eye(K)
-    se = np.sqrt(np.maximum(np.diag(Sigma), 0))
-
-    try:
-        L = np.linalg.cholesky(Sigma)
-    except np.linalg.LinAlgError:
-        # fallback: eigen-decomp
-        w, V = np.linalg.eigh(Sigma)
-        w = np.clip(w, 0, None)
-        L = V * np.sqrt(w)
-
-    Z = rng.standard_normal((K, B))
-    boot_diffs = L @ Z                 # (K, B) draws under H0 (mean 0)
-    boot_t = np.abs(boot_diffs) / se[:, None]
-
     abs_t = np.abs(t_stats)
+    B = boot_t.shape[1]
     order = np.argsort(-abs_t)         # descending |t|
-    q = np.empty(K, dtype=float)
-    running_max = np.zeros(B)
+    q = np.empty(len(abs_t))
     prev_q = 0.0
     for rank, idx in enumerate(order):
-        candidates = order[rank:]      # remaining hypotheses
-        max_t_boot = boot_t[candidates].max(axis=0)
-        running_max = np.maximum(running_max, max_t_boot)  # not used; we re-pool each step
-        p = float((max_t_boot >= abs_t[idx]).mean())
-        # monotone stepdown: enforce non-decreasing q
-        q[idx] = max(p, prev_q)
-        prev_q = q[idx]
+        max_t = boot_t[order[rank:]].max(axis=0)
+        p = (1 + np.sum(max_t >= abs_t[idx])) / (B + 1)
+        q[idx] = prev_q = max(p, prev_q)
     return q
 
 
-def adjust_pairwise_rw(res, pairs: pd.DataFrame, X_cols: list[str], bucket_names: list[str],
+def adjust_pairwise_rw(res, pairs: pd.DataFrame, X_cols: list[str], lags: int = 5, block_len: int = 10,
                        B: int = 1000, seed: int = 7) -> pd.DataFrame:
-    """Add an ``rw_qvalue`` column via Romano-Wolf stepdown per coefficient family."""
+    """Add Romano-Wolf q-values for the testable contrasts.
+
+    ``rw_qvalue`` controls FWER within a coefficient family, ``rw_qvalue_all``
+    across every testable contrast of the stock.
+    """
     out = pairs.copy()
     out["rw_qvalue"] = np.nan
-    beta = res.params.to_numpy()
-    cov = res.cov_params().to_numpy()
+    out["rw_qvalue_all"] = np.nan
+    test = out[out["testable"]]
+    if test.empty:
+        return out
 
-    for coef, sub in out.groupby("coef", sort=False):
-        K = len(sub)
-        R_block = np.zeros((K, len(beta)))
-        for k, (_, row) in enumerate(sub.iterrows()):
-            ia = _coef_index(X_cols, coef, row["bucket_a"])
-            ib = _coef_index(X_cols, coef, row["bucket_b"])
-            R_block[k, ia] = 1.0
-            R_block[k, ib] = -1.0
-        q = romano_wolf(sub["p_value"].to_numpy(),
-                        sub["t_stat"].to_numpy(),
-                        R_block, beta, cov, B=B, seed=seed)
-        out.loc[sub.index, "rw_qvalue"] = q
+    R = np.array([_contrast(X_cols, c, a, b) for c, a, b in
+                  test[["coef", "bucket_a", "bucket_b"]].itertuples(index=False)])
+    t = test["t_stat"].to_numpy()
+    boot_t = bootstrap_t(res.model.exog, np.asarray(res.resid), R, R @ np.asarray(res.params), lags=lags,
+                         block_len=block_len, B=B, seed=seed)
+
+    out.loc[test.index, "rw_qvalue_all"] = romano_wolf(t, boot_t)
+    for coef in test["coef"].unique():
+        fam = (test["coef"] == coef).to_numpy()
+        out.loc[test.index[fam], "rw_qvalue"] = romano_wolf(t[fam], boot_t[fam])
     return out
 
 
 # ---- Coefficient table & bucket sample sizes ----------------------------
 
-def coefficient_table(res, X_cols: list[str], bucket_names: list[str]) -> pd.DataFrame:
-    """Long table of (coef_family, bucket, estimate, se, t, p)."""
+def coefficient_table(res, bucket_names: list[str], bucket_n: pd.DataFrame,
+                      min_events: int = MIN_EVENTS) -> pd.DataFrame:
+    """Long table of (coef_family, bucket, estimate, se, t, p, n_events, reliable).
+
+    ``n_events`` is the number of event days behind θ_FOMC / θ_SUE and the
+    number of bucket days for the other families. Coefficients not in the
+    design get NaN estimates.
+    """
+    counts = bucket_n.set_index("bucket")
     rows = []
-    beta = res.params
-    se = res.bse
-    t = res.tvalues
-    p = res.pvalues
     for coef in INTERACTION_VARS:
         for b in bucket_names:
             col = f"{coef}__{b}"
-            if col not in beta.index:
-                continue
+            fitted = col in res.params.index
+            n_events = int(counts.loc[b, EVENT_COUNTS.get(coef, "n")])
+            enough = counts.loc[b, "n"] >= MIN_BUCKET_DAYS
+            if coef in EVENT_COUNTS:
+                enough = enough and n_events >= min_events
             rows.append({
                 "coef": coef,
                 "bucket": b,
-                "estimate": float(beta[col]),
-                "se": float(se[col]),
-                "t": float(t[col]),
-                "p": float(p[col]),
+                "estimate": float(res.params[col]) if fitted else np.nan,
+                "se": float(res.bse[col]) if fitted else np.nan,
+                "t": float(res.tvalues[col]) if fitted else np.nan,
+                "p": float(res.pvalues[col]) if fitted else np.nan,
+                "n_events": n_events,
+                "reliable": bool(fitted and enough),
             })
     return pd.DataFrame(rows)
 
 
-def bucket_counts(panel: pd.DataFrame) -> pd.DataFrame:
-    """Count trading days in each of the 4 buckets — flag those with n < 100."""
+def bucket_counts(panel: pd.DataFrame, state_col: str = "news_state") -> pd.DataFrame:
+    """Count days and event days in each bucket — flag those with n < MIN_BUCKET_DAYS.
+
+    Counts every row given, so pass the estimation sample.
+    """
+    dummies = _bucket_dummies(panel, state_col).astype(bool)
+    sue = panel["sue"].fillna(0.0) if "sue" in panel.columns else pd.Series(0.0, index=panel.index)
     rows = []
     for k, n in BUCKETS:
-        if n == "active":
-            mask = panel["news_state"].astype(bool)
-        else:
-            mask = ~panel["news_state"].astype(bool)
-        if k == "bull":
-            mask = mask & panel["is_bull"].astype(bool)
-        else:
-            mask = mask & panel["is_bear"].astype(bool)
+        mask = dummies[f"D_{k}_{n}"]
         n_obs = int(mask.sum())
-        rows.append({"bucket": f"{k}_{n}", "n": n_obs, "underidentified": n_obs < 100})
+        rows.append({
+            "bucket": f"{k}_{n}",
+            "n": n_obs,
+            "underidentified": n_obs < MIN_BUCKET_DAYS,
+            "n_earnings": int((sue[mask] != 0).sum()),
+            "n_fomc_moves": int((panel.loc[mask, "mp_surprise"] != 0).sum()),
+        })
     return pd.DataFrame(rows)
 
 
@@ -295,15 +377,18 @@ class RegressionResult:
 
 
 def run_regression(panel: pd.DataFrame, ticker: str, hac_lags: int = 5,
-                   rw_bootstrap: int = 1000, seed: int = 7) -> RegressionResult:
-    y, X, bucket_names, X_cols = build_design(panel, ticker)
+                   rw_bootstrap: int = 1000, seed: int = 7, state_col: str = "news_state",
+                   block_len: int = 10, min_events: int = MIN_EVENTS) -> RegressionResult:
+    panel = _with_news_regressor(panel, state_col)
+    y, X, bucket_names, X_cols = build_design(panel, ticker, state_col)
     if len(y) < len(X.columns) + 30:
         raise ValueError(f"Too few observations ({len(y)}) for spec with {len(X.columns)} regressors")
     res = fit_hac(y, X, lags=hac_lags)
-    coefs = coefficient_table(res, X_cols, bucket_names)
-    pairs = pairwise_wald(res, X_cols, bucket_names)
-    pairs = adjust_pairwise_rw(res, pairs, X_cols, bucket_names, B=rw_bootstrap, seed=seed)
-    bucket_n = bucket_counts(panel.loc[y.index])
+    bucket_n = bucket_counts(panel.loc[y.index], state_col)
+    coefs = coefficient_table(res, bucket_names, bucket_n, min_events=min_events)
+    pairs = pairwise_wald(res, X_cols, bucket_names, coefs)
+    pairs = adjust_pairwise_rw(res, pairs, X_cols, lags=hac_lags, block_len=block_len,
+                               B=rw_bootstrap, seed=seed)
     return RegressionResult(
         res=res, X_cols=X_cols, bucket_names=bucket_names,
         coef_table=coefs, pairs=pairs, bucket_n=bucket_n,
@@ -331,8 +416,9 @@ if __name__ == "__main__":
     print("=== coefficient table (interaction terms only) ===")
     print(out.coef_table.round(4).to_string(index=False))
     print()
-    print("=== pairwise Wald tests (top 10 by |t|, with RW q-values) ===")
-    top = out.pairs.reindex(out.pairs["t_stat"].abs().sort_values(ascending=False).index).head(10)
+    print(f"=== pairwise Wald tests (top 10 of {out.pairs['testable'].sum()} testable by |t|, with RW q-values) ===")
+    tested = out.pairs[out.pairs["testable"]].drop(columns="testable")
+    top = tested.reindex(tested["t_stat"].abs().sort_values(ascending=False).index).head(10)
     print(top.round(4).to_string(index=False))
 
     coef_path = ROOT / "data" / "processed" / f"{ticker}_coefficients.parquet"

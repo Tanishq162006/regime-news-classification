@@ -14,16 +14,29 @@ cells.append(nbf.v4.new_markdown_cell("""# Phase 2 — News features (GDELT time
 Inspection of the daily news feature pipeline using **GDELT 2.0 TimelineTone**
 as the sentiment source (rather than per-article FinBERT scoring):
 
-1. Two API calls to GDELT return daily `vol` (article count) and `sent` (mean V2Tone) for the entire window.
-2. Compute `sent_innov` = AR(5) residual of `sent` with `vol` controls. **This is the proper RHS variable; raw `sent` is never used in regression.**
+1. Two API calls to GDELT return daily `vol` (article count) and `sent` (mean V2Tone) for the entire window. The query uses the company name, plus the ticker only where the ticker is unambiguous.
+2. Put the news on the trading calendar: weekend and holiday news moves to the next trading day, weighted by volume.
+3. Compute the sentiment innovation = AR(5) residual of `sent` with `vol` controls. **This is the proper RHS variable; raw `sent` is never used in regression.** Two versions:
+   - `sent_innov` — AR fitted on the full sample; goes with the full-sample news state.
+   - `sent_innov_rt` — AR refitted every 21 days on earlier days only, after 252 days of history; goes with the one-sided detector state.
 
 GDELT V2Tone substitutes for FinBERT — sentiment is pre-computed across GDELT's
 global news graph rather than scored per-article on local hardware. Tradeoff:
 we lose article-level `dispersion` and TF-IDF `novelty` features, but those
-aren't in the regression spec — only `vol`, `sent`, and `sent_innov` enter.
+aren't in the regression spec — only the sentiment innovation enters the regression.
+
+**Dates.** GDELT's daily bins are UTC calendar days, and that date is kept as is.
+The UTC day ends at 19:00 or 20:00 New York time, so day *t* includes a few hours
+of news from after the close.
+
+**Coverage.** GDELT DOC 2.0 starts on 2017-01-01. Earlier panel days have no news
+data, which is not the same as no news: `has_news_data` is False, the innovations
+are NaN, and the detectors and regression leave those days out. The same holds for
+trading days inside the window for which GDELT returns no record.
 
 Requires `data/raw/news_<TICKER>_timeline.parquet` from
-`scripts/fetch_gdelt_news.py` or `pipeline/news_loaders/gdelt_timeline.py`."""))
+`scripts/run_pipeline.py` or `pipeline/news_loaders/gdelt_timeline.py`. Files
+fetched before 2026-12-24 have dates one day early and must be refetched."""))
 
 cells.append(nbf.v4.new_code_cell("""import sys
 from pathlib import Path
@@ -61,74 +74,80 @@ print(f"vol mean     : {timeline['vol'].mean():.1f}, max: {timeline['vol'].max()
 print(f"sent range   : [{timeline['sent'].min():.3f}, {timeline['sent'].max():.3f}]")
 timeline.head()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 2. Compute sent_innov + daily features"))
+cells.append(nbf.v4.new_markdown_cell("## 2. Trading-day features and innovations"))
 
-cells.append(nbf.v4.new_code_cell("""bundle = build_features_from_timeline(timeline, lags=5)
+cells.append(nbf.v4.new_code_cell("""bundle = build_features_from_timeline(timeline)
 print("method:", bundle.method)
-daily = bundle.daily.copy()
-print(f"daily features shape: {daily.shape}")
-daily.describe().round(3)"""))
 
-cells.append(nbf.v4.new_code_cell("""# 2-panel time series: vol + sent
+panel = pd.read_parquet(ROOT / "data" / "processed" / f"{TICKER}_panel.parquet")
+panel.index = pd.to_datetime(panel.index)
+panel = attach_news_features(panel, bundle.daily, lags=5)
+
+covered = panel[panel["has_news_data"]]
+inside = panel.loc[covered.index.min():covered.index.max()]
+print(f"news coverage : {covered.index.min().date()} → {covered.index.max().date()}, "
+      f"{len(covered):,} of {len(panel):,} trading days")
+print(f"gaps inside   : {int((~inside['has_news_data']).sum())} trading days")
+for c in ["sent_innov", "sent_innov_rt"]:
+    print(f"{c:14s}: from {panel[c].first_valid_index().date()}, {panel[c].notna().sum():,} days")
+covered[["vol", "sent", "sent_innov", "sent_innov_rt"]].describe().round(3)"""))
+
+cells.append(nbf.v4.new_code_cell("""# 2-panel time series: vol + sent. Plotting `inside` leaves source gaps visible.
 fig, axes = plt.subplots(2, 1, figsize=(13, 6), sharex=True)
-axes[0].plot(daily.index, daily["vol"], color="tab:gray", lw=0.7)
+axes[0].plot(inside.index, inside["vol"], color="tab:gray", lw=0.7)
 axes[0].set_ylabel("vol (article count)")
-axes[0].set_title(f"{TICKER} — daily article volume")
+axes[0].set_title(f"{TICKER} — article volume per trading day (Mondays include the weekend)")
 axes[0].grid(True, alpha=0.3)
-axes[1].plot(daily.index, daily["sent"], color="tab:blue", lw=0.7)
+axes[1].plot(inside.index, inside["sent"], color="tab:blue", lw=0.7)
 axes[1].axhline(0, color="black", lw=0.5)
 axes[1].set_ylabel("sent (V2Tone / 10)")
 axes[1].set_xlabel("date")
-axes[1].set_title(f"{TICKER} — daily mean sentiment (GDELT V2Tone)")
+axes[1].set_title(f"{TICKER} — volume-weighted sentiment per trading day (GDELT V2Tone)")
 axes[1].grid(True, alpha=0.3)
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 3. Raw `sent` vs `sent_innov`\n\nThe AR(5) innovation removes autocorrelation and reactive content. We expect `sent_innov` to be ~white-noise around zero with no momentum."))
+cells.append(nbf.v4.new_markdown_cell("## 3. Raw `sent` vs the innovations\n\nThe AR(5) residual removes the part of today's tone that past tone and volume predict. The two versions should be close to each other: they differ only in which days the AR coefficients are fitted on."))
 
-cells.append(nbf.v4.new_code_cell("""fig, axes = plt.subplots(2, 1, figsize=(13, 6), sharex=True)
-axes[0].plot(daily.index, daily["sent"], color="tab:blue", lw=0.6)
-axes[0].set_title("raw sent_t (GDELT V2Tone, normalized)")
-axes[0].axhline(0, color="black", lw=0.5)
-axes[0].set_ylabel("sent")
-axes[1].plot(daily.index, daily["sent_innov"], color="tab:red", lw=0.6)
-axes[1].set_title("sent_innov_t (AR(5) residual w/ vol controls)")
-axes[1].axhline(0, color="black", lw=0.5)
-axes[1].set_ylabel("sent_innov")
-axes[1].set_xlabel("date")
+cells.append(nbf.v4.new_code_cell("""fig, axes = plt.subplots(3, 1, figsize=(13, 8), sharex=True)
+for ax, col, color, title in [
+    (axes[0], "sent", "tab:blue", "raw sent (GDELT V2Tone, normalized)"),
+    (axes[1], "sent_innov", "tab:red", "sent_innov (AR(5) residual, fitted on the full sample)"),
+    (axes[2], "sent_innov_rt", "tab:green", "sent_innov_rt (AR(5) residual, fitted on earlier days only)"),
+]:
+    ax.plot(inside.index, inside[col], color=color, lw=0.6)
+    ax.axhline(0, color="black", lw=0.5)
+    ax.set_title(title)
+    ax.set_ylabel(col)
+axes[2].set_xlabel("date")
 plt.tight_layout()
-plt.show()"""))
+plt.show()
+both = panel[["sent_innov", "sent_innov_rt"]].dropna()
+print(f"correlation of the two innovations: {both.corr().iloc[0, 1]:.4f}  (n={len(both):,})")"""))
 
-cells.append(nbf.v4.new_code_cell("""# Autocorrelation diagnostic — sent should be sticky, sent_innov should not.
+cells.append(nbf.v4.new_code_cell("""# Autocorrelation diagnostic — sent should be sticky, the innovations should not.
 from statsmodels.tsa.stattools import acf
 
-s = daily["sent"].dropna()
-si = daily["sent_innov"].dropna()
-acf_sent = acf(s, nlags=20, fft=True)
-acf_innov = acf(si, nlags=20, fft=True)
-
+series = {"sent": "tab:blue", "sent_innov": "tab:red", "sent_innov_rt": "tab:green"}
 fig, ax = plt.subplots(figsize=(10, 4))
-xs = np.arange(len(acf_sent))
-width = 0.4
-ax.bar(xs - width/2, acf_sent, width=width, label="sent", color="tab:blue", alpha=0.85)
-ax.bar(xs + width/2, acf_innov, width=width, label="sent_innov", color="tab:red", alpha=0.85)
+width = 0.27
+for j, (col, color) in enumerate(series.items()):
+    a = acf(panel[col].dropna(), nlags=20, fft=True)
+    ax.bar(np.arange(len(a)) + (j - 1) * width, a, width=width, label=col, color=color, alpha=0.85)
+band = 1.96 / np.sqrt(panel["sent_innov"].notna().sum())
 ax.axhline(0, color="black", lw=0.5)
-ax.axhline(1.96 / np.sqrt(len(daily)), color="gray", lw=0.5, ls="--", label="±1.96/√N")
-ax.axhline(-1.96 / np.sqrt(len(daily)), color="gray", lw=0.5, ls="--")
-ax.set_xlabel("lag")
+ax.axhline(band, color="gray", lw=0.5, ls="--", label="±1.96/√N")
+ax.axhline(-band, color="gray", lw=0.5, ls="--")
+ax.set_xlabel("lag (trading days)")
 ax.set_ylabel("autocorrelation")
-ax.set_title("sent vs sent_innov — autocorrelation function")
+ax.set_title("raw sentiment vs innovations — autocorrelation function")
 ax.legend()
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 4. sent_innov vs return\n\nThe contemporaneous return → sentiment-innovation relationship. With dense daily news for a mega-cap like AAPL, we expect a small but statistically meaningful positive correlation, with much of the daily noise being uninformative."))
+cells.append(nbf.v4.new_markdown_cell("## 4. sent_innov vs return\n\nSame-day return against sentiment innovation, on days with news data. This is a correlation: news can move the price, and a price move can also generate news."))
 
-cells.append(nbf.v4.new_code_cell("""panel = pd.read_parquet(ROOT / "data" / "processed" / f"{TICKER}_panel.parquet")
-panel = attach_news_features(panel, daily)
-panel.index = pd.to_datetime(panel.index)
-
-ret_col = f"ret_{TICKER.lower()}"
+cells.append(nbf.v4.new_code_cell("""ret_col = f"ret_{TICKER.lower()}"
 sub = panel[panel["sent_innov"].abs() > 0.005]  # focus on days with non-trivial innovation
 
 corr = sub[[ret_col, "sent_innov"]].corr().iloc[0, 1]
@@ -145,9 +164,10 @@ plt.show()"""))
 
 cells.append(nbf.v4.new_markdown_cell("""## Phase 2 features takeaways
 
-- **GDELT TimelineTone** gives us pre-computed daily sentiment over the full 2017–2025 window in two HTTP calls. No FinBERT, no per-article processing.
-- `sent_innov` autocorrelation is suppressed relative to raw `sent` — the AR(5) residual transformation does real work.
-- The detectors in notebook 03 localize the time-varying return ↔ sent_innov relationship — most days are noise, only some windows carry structural signal.
+- **GDELT TimelineTone** gives pre-computed daily sentiment for 2017–2025 in two HTTP calls, with no per-article processing.
+- `sent_innov` is the AR(5) residual, so its autocorrelation at lags 1–5 should be close to zero; compare it with raw `sent` in the plot above.
+- `sent_innov_rt` uses AR coefficients from earlier days only, so the one-sided detector state in notebook 03 contains no later information. It needs 252 days of history before its first value.
+- The detectors in notebook 03 look for windows where the return ↔ `sent_innov` relationship is detectable.
 
 **Next: notebook 03 — detectors + ensemble + validation.**"""))
 

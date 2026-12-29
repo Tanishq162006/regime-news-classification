@@ -5,7 +5,7 @@ so the downstream pipeline (features.py) skips FinBERT scoring entirely:
 GDELT pre-computes V2Tone over the global news graph.
 
 Output schema (canonical, downstream-compatible):
-    date         : datetime64 (NY-day-normalized, tz-naive)
+    date         : datetime64 (GDELT's own UTC calendar day, tz-naive)
     ticker       : str
     vol          : int    (article count for the query that day)
     sent         : float  (mean V2Tone normalized to [-1, 1])
@@ -21,39 +21,87 @@ Coverage: 2017-01-01 onwards (DOC 2.0 doesn't index pre-2017).
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Tuple
 
 import pandas as pd
 import requests
 
 BASE_URL = "https://api.gdeltproject.org/api/v2/doc/doc"
-DEFAULT_TIMEOUT = 60
+DEFAULT_TIMEOUT = 120
 RETRY_ATTEMPTS = 5
 BACKOFF_BASE = 15.0
+MIN_REQUEST_GAP = 12.0  # seconds from one reply to the next request, across all threads
+
+RESPONSE_CACHE = Path(__file__).resolve().parent.parent.parent / "data" / "raw" / "gdelt_responses"
+
+_throttle_lock = threading.Lock()
+_last_request = 0.0
+
+
+def _throttled_get(params: dict) -> requests.Response:
+    """One request at a time, spaced from the end of the previous reply.
+
+    GDELT's limit is per IP, not per ticker, and replies can take longer than
+    the gap itself, so timing from the start of a request is not enough.
+    """
+    global _last_request
+    with _throttle_lock:
+        wait = _last_request + MIN_REQUEST_GAP - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return requests.get(BASE_URL, params=params, timeout=DEFAULT_TIMEOUT)
+        finally:
+            _last_request = time.monotonic()
+
+
+# Tickers that are not words or common abbreviations, so they are safe to search
+# bare. Anything else (JPM, T, M, LOW, COST ...) pulls in unrelated articles and
+# is searched by company name only.
+UNAMBIGUOUS_TICKERS = {"AAPL", "MSFT", "GOOGL", "AMZN", "TSLA", "NVDA"}
+
+
+ALIASES_FILE = Path(__file__).with_name("aliases.json")
 
 
 def _aliases_default(ticker: str) -> list[str]:
-    """Default name aliases for a few well-known tickers."""
-    aliases = {
-        "AAPL": ["Apple Inc"],
-        "MSFT": ["Microsoft"],
-        "GOOGL": ["Google", "Alphabet"],
-        "AMZN": ["Amazon"],
-        "META": ["Meta Platforms", "Facebook"],
-        "TSLA": ["Tesla"],
-        "NVDA": ["Nvidia"],
-        "JPM": ["JPMorgan"],
-        "JNJ": ["Johnson & Johnson"],
-    }
-    return aliases.get(ticker.upper(), [])
+    """Search names from aliases.json; empty if the ticker is not listed."""
+    return json.loads(ALIASES_FILE.read_text()).get(ticker.upper(), [])
 
 
 def _build_query(ticker: str, aliases: list[str]) -> str:
-    parts = [f'"{a}"' if " " in a else a for a in aliases] + [ticker.upper()]
-    return f"({' OR '.join(parts)}) sourcelang:eng"
+    ticker = ticker.upper()
+    if not aliases:
+        raise ValueError(
+            f"no company-name alias for {ticker}; searching the bare ticker is too "
+            f"imprecise. Add it to aliases.json or pass aliases_override."
+        )
+    parts = [a if a.isalnum() else f'"{a}"' for a in aliases]
+    if ticker in UNAMBIGUOUS_TICKERS:
+        parts.append(ticker)
+    # GDELT rejects parentheses around a single term.
+    body = f"({' OR '.join(parts)})" if len(parts) > 1 else parts[0]
+    return f"{body} sourcelang:eng"
+
+
+def _fetch_cached(params: dict) -> dict | None:
+    """Keep each reply on disk so a failed second call does not waste the first."""
+    key = hashlib.sha1(json.dumps(params, sort_keys=True).encode()).hexdigest()[:16]
+    path = RESPONSE_CACHE / f"{params['mode']}_{key}.json"
+    if path.exists():
+        return json.loads(path.read_text())
+    reply = _fetch_with_retry(params)
+    if reply and reply.get("timeline"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(reply))
+    return reply
 
 
 def _fetch_with_retry(params: dict, attempts: int = RETRY_ATTEMPTS) -> dict | None:
@@ -63,7 +111,7 @@ def _fetch_with_retry(params: dict, attempts: int = RETRY_ATTEMPTS) -> dict | No
             print(f"  retry {k+1}/{attempts} after {wait:.0f}s", flush=True)
             time.sleep(wait)
         try:
-            r = requests.get(BASE_URL, params=params, timeout=DEFAULT_TIMEOUT)
+            r = _throttled_get(params)
         except requests.exceptions.RequestException as e:
             print(f"  network error: {e}", flush=True)
             continue
@@ -82,7 +130,12 @@ def _fetch_with_retry(params: dict, attempts: int = RETRY_ATTEMPTS) -> dict | No
 
 
 def _gdelt_date_to_ts(s: str) -> pd.Timestamp:
-    return pd.to_datetime(s, format="%Y%m%dT%H%M%SZ", utc=True).tz_convert("America/New_York").normalize().tz_localize(None)
+    """Daily bins are stamped 00:00 UTC. Keep that calendar date.
+
+    Converting to New York time would move every bin to the previous day and
+    pair each return with the following day's news.
+    """
+    return pd.to_datetime(s, format="%Y%m%dT%H%M%SZ").normalize()
 
 
 def _to_iso(s: str) -> str:
@@ -98,7 +151,6 @@ def _to_iso_end(s: str) -> str:
 class GdeltTimelineLoader:
     name: str = "gdelt_timeline"
     aliases_override: dict[str, list[str]] | None = None
-    pace_seconds: float = 8.0  # gap between the two API calls
 
     def _aliases_for(self, ticker: str) -> list[str]:
         if self.aliases_override is not None:
@@ -118,7 +170,7 @@ class GdeltTimelineLoader:
         # Call 1 — TimelineTone (daily mean V2Tone)
         if verbose:
             print(f"[gdelt-timeline] fetching TimelineTone …", flush=True)
-        tone_json = _fetch_with_retry({
+        tone_json = _fetch_cached({
             "query": query,
             "mode": "TimelineTone",
             "format": "json",
@@ -130,10 +182,9 @@ class GdeltTimelineLoader:
             raise RuntimeError("TimelineTone fetch failed")
 
         # Call 2 — TimelineVolRaw (daily article count for query + global denominator)
-        time.sleep(self.pace_seconds)
         if verbose:
             print(f"[gdelt-timeline] fetching TimelineVolRaw …", flush=True)
-        vol_json = _fetch_with_retry({
+        vol_json = _fetch_cached({
             "query": query,
             "mode": "TimelineVolRaw",
             "format": "json",
@@ -144,7 +195,7 @@ class GdeltTimelineLoader:
             raise RuntimeError("TimelineVolRaw fetch failed")
 
         # Parse tone
-        tone_data = tone_json.get("timeline", [{}])[0].get("data", [])
+        tone_data = (tone_json.get("timeline") or [{}])[0].get("data", [])
         tone_df = pd.DataFrame(tone_data)
         if tone_df.empty:
             return pd.DataFrame(columns=["date", "ticker", "vol", "sent", "gdelt_total_vol"])
@@ -155,10 +206,10 @@ class GdeltTimelineLoader:
         tone_df = tone_df[["date", "sent"]]
 
         # Parse volume
-        vol_data = vol_json.get("timeline", [{}])[0].get("data", [])
+        vol_data = (vol_json.get("timeline") or [{}])[0].get("data", [])
         vol_df = pd.DataFrame(vol_data)
         if vol_df.empty:
-            vol_df = pd.DataFrame(columns=["date", "value", "norm"])
+            vol_df = pd.DataFrame(columns=["date", "vol", "gdelt_total_vol"])
         else:
             vol_df["date"] = vol_df["date"].apply(_gdelt_date_to_ts)
             vol_df = vol_df.rename(columns={"value": "vol", "norm": "gdelt_total_vol"})
@@ -168,7 +219,6 @@ class GdeltTimelineLoader:
         out = tone_df.merge(vol_df, on="date", how="outer")
         out["vol"] = out["vol"].fillna(0).astype(int)
         out["gdelt_total_vol"] = out["gdelt_total_vol"].fillna(0).astype(int)
-        out["sent"] = out["sent"].fillna(0.0)
         out["ticker"] = ticker.upper()
         out = out[["date", "ticker", "vol", "sent", "gdelt_total_vol"]].sort_values("date").reset_index(drop=True)
 

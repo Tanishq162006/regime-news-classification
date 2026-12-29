@@ -1,134 +1,137 @@
-# Regime × News-State Conditional Asset Pricing
+# Does news change how a stock moves with the market?
 
-A research-grade implementation of a **conditional factor model** that asks
-whether a stock's market beta and macro-shock sensitivities reorganize when
-news is a structurally meaningful information source for that stock.
+Some days a company is all over the news. Most days it isn't. This project asks whether a stock behaves
+differently after a burst of coverage: does it follow the market more closely, and does it react more strongly to the tone
+of its own news? And does the answer depend on whether the market is going up or down?
 
-The design partitions every trading day into one of four buckets:
+To find out, we sort every trading day for every stock into one of four groups:
 
-```
-                   news_state
-                active          dormant
-       bull   bull_active     bull_dormant
-regime
-       bear   bear_active     bear_dormant
-```
-
-— and estimates a separate (α, β_market, θ_FOMC, θ_SUE, θ_news) tuple per
-bucket. **News is treated as a state variable that conditions all other
-coefficients, not as an additive regressor.**
-
-Methodology spec: see [`docs/data_pipeline.md`](docs/data_pipeline.md).
-Engineering log + data-source audit: see [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
-Forward plan for Phases 4-6: see [`docs/NEXT_STEPS.md`](docs/NEXT_STEPS.md).
-
----
-
-## Status
-
-| Phase | Deliverable | Status |
+| | Unusual news yesterday ("active") | Ordinary news yesterday ("dormant") |
 |---|---|---|
-| 1 | Daily price + factor + event panel for one ticker | **complete (real data)** |
-| 2 | Three news-active detectors (Kalman / Granger / Bai-Perron) + ensemble + validation | **complete (AAPL 2017-2025)** |
-| 3 | Single-stock 4-bucket regression + Streamlit explorer | **complete (AAPL 2017-2025)** |
-| 4 | Universe scaling — S&P 500 | **runner built, awaiting BigQuery for scale** |
-| 5 | Cross-sectional sorts, clusters, sector breakdowns | pending |
-| 6 | ICAIF paper draft | pending |
+| **Bull market** | bull, active | bull, dormant |
+| **Bear market** | bear, active | bear, dormant |
 
-> **Hard project rule**: no synthetic, fabricated, or placebo data anywhere
-> in the pipeline. All Phase 2/3 results are computed from real news only.
-> See [`docs/CHANGELOG.md`](docs/CHANGELOG.md) §"Synthetic Data — Used Briefly,
-> Then Removed" for the full story.
+Then we compare the groups. The main number is beta: how much a stock tends to move when the market moves 1%.
 
----
+## What we found
 
-## Repository layout
+We tested 55 large US stocks, five from each sector, from 2017 to 2025. **Unusual news does not change a stock's
+beta the next day.** The difference is +0.002, and the 95% range (-0.029 to +0.034) leaves little room for a large
+effect.
 
-```
-pipeline/                        # importable, testable modules
-├── prices.py                    # yfinance — ticker + SPY benchmark
-├── factors.py                   # Ken French FF5 + momentum (direct ZIP fetch)
-├── fomc.py                      # FOMC dates + DFEDTARU surprise proxy (FRED)
-├── earnings.py                  # yfinance earnings dates + SUE proxy
-├── regime.py                    # 200-DMA + 15% drawdown bull/bear from SPY
-├── news.py                      # NewsLoader interface (CSV / Empty / FNSPID)
-├── news_loaders/
-│   └── gdelt_doc.py             # GdeltDocLoader — public REST, no auth
-├── features.py                  # FinBERT scoring + daily aggregation + sent_innov
-├── detectors.py                 # 3 detectors + 2-of-3 ensemble + smoother
-├── regression.py                # 4-bucket interaction OLS + Wald + Romano-Wolf
-├── validation.py                # earnings hit rate / FOMC overlap / placebo / OOS
-└── assemble.py                  # CLI: assembles Phase 1 panel for one ticker
+| | Question | Answer |
+|---|---|---|
+| H1 | In a bull market, is beta higher the day after unusual news? | No (+0.002, q = 0.974) |
+| H2 | After unusual news, is beta higher in bear markets than in bull markets? | Yes (+0.097, q = 0.009), but it is just as high on quiet bear-market days, so news isn't the reason |
+| H3 | In a bear market, does unusual news change the reaction to interest rate moves? | We can't say. There were only 9 rate changes in bear markets |
+| H4 | Does the news tone matter more after unusual news? | Not shown. In bull markets it comes close (q = 0.060), but the hint goes away without earnings days |
 
-notebooks/                       # Jupyter exploration + per-phase write-ups
-├── 01_phase1_data_panel.ipynb   # coverage, price, returns, factors, sanity
-└── (02-04 regenerate from real news; see scripts/build_nb_*.py)
+q is a p-value adjusted for running several tests at once. We count anything below 0.05 as significant.
 
-scripts/                         # one-shot helpers
-├── fetch_gdelt_news.py          # per-ticker GDELT fetch CLI
-├── progress_dashboard.py        # local HTTP dashboard for fetch progress
-└── build_nb_0{1..4}.py          # deterministic notebook builders
+A few other things came out of the checks:
 
-docs/
-├── data_pipeline.md             # methodology spec, source-period mapping
-└── CHANGELOG.md                 # engineering journey + data-source audit
+- **Timing matters.** On the day of the news itself, beta *is* higher (+0.051). That could be a real effect, or it could be that
+  big price moves attract coverage. Daily data can't tell the two apart.
+- **Nothing lingers after earnings.** Beta is not higher in the five days after an earnings report
+  ([details](docs/EARNINGS_RESULTS.md)).
+- **Low-beta stocks move closer to the market in crashes.** We noticed this after the main test, so we checked it on 2000-2016.
+  It holds there too, but only because of 2008-09, and it depends on how a bear market is defined
+  ([details](docs/LOW_BETA_RESULTS.md)).
+- **One check disagrees.** If a structural-break test (Bai-Perron) decides which days are active, H1 comes out positive
+  (+0.092, q = 0.009). We don't have a full explanation for that.
 
-app.py                           # Streamlit single-stock explorer (Phase 3)
-data/                            # gitignored — caches and processed parquets
-results/                         # gitignored — model outputs and figures
-```
+The full tables are in [`docs/POOLED_RESULTS.md`](docs/POOLED_RESULTS.md).
 
-Notebooks **call into** `pipeline/`; they don't contain long logic. Same code
-runs in tests, CLI, and notebooks.
+> The Apple results published here in May 2026 were wrong. Among other things, returns were matched with the wrong day's news.
+> [`docs/CHANGELOG.md`](docs/CHANGELOG.md) lists what was fixed. Please don't cite the old numbers. The notebooks still show them.
 
----
+## How it works
 
-## Quick start
+1. **Is the market up or down?** A bear market starts when SPY closes 15% below its peak. It ends once SPY is 20%
+   above its low and back over its 200-day average.
+2. **Was there unusual news?** We take the stock's share of all articles GDELT tracked that day. If it is in the top fifth of the
+   stock's own last 60 trading days, the *next* day counts as active.
+3. **Compare the four groups.** One regression covers all 55 stocks. Each keeps its own beta, and we measure how beta
+   shifts between groups.
+4. **Check the result.** The errors allow for all stocks sharing the same market days, and the q-values come from a bootstrap.
 
-### Prerequisites
-- Python 3.11+
-- `pip install -r requirements.txt`
-- Internet access for yfinance, Ken French ZIPs, FRED, GDELT
-- ~3 GB disk for the FinBERT model + data caches
+Why yesterday's news and not today's? Because a big price move creates headlines. If we used today's news, we would partly be
+picking days *because* the stock moved.
 
-### Phase 1 — runs immediately
+We wrote the rules for the main tests down before running them. They are in the `docs/*_RULE.md` files, along with every later change
+and what we already knew at the time. They were added to this repository together with the results, so the commit history
+alone doesn't prove the order.
 
-```bash
-python -m pipeline.assemble AAPL --start 2010-01-01 --end 2025-12-31
-# → data/processed/AAPL_panel.parquet  (4,022 trading days × 19 columns)
+Three other methods (Kalman filter, rolling Granger test, Bai-Perron breaks) were the original way of choosing active days. They are
+still here as a second opinion. They look at whether news and returns are linked, and in a single stock that is often the case nearly
+all the time, which leaves few quiet days to compare with.
 
-jupyter lab notebooks/01_phase1_data_panel.ipynb
-```
+**Everything runs on real data.** No synthetic or made-up data is used anywhere.
 
-### Phase 2/3 — needs news data (~30 seconds for AAPL)
+## Run it yourself
 
-GDELT 2.0 DOC API's `TimelineTone` + `TimelineVolRaw` modes return daily
-sentiment + volume in **two HTTP calls**. No auth, no API key, no signup.
-Coverage: 2017-01-01 onwards.
+You need Python 3.11 or newer and an internet connection. No API keys.
 
 ```bash
-# all-in-one: fetch + features + detectors + regression
+pip install -r requirements.txt
+```
+
+One stock, start to finish:
+
+```bash
 python scripts/run_pipeline.py --ticker AAPL
+```
 
-# multiple tickers (Phase 4 starter):
-python scripts/run_pipeline.py --tickers AAPL,MSFT,NVDA --parallel 3
+The interactive explorer:
 
-# interactive 6-panel dashboard:
+```bash
 streamlit run app.py
 ```
 
-Or run the stages manually if you want intermediate inspection:
+The full 55-stock test:
 
 ```bash
-python -m pipeline.news_loaders.gdelt_timeline --ticker AAPL --start 2017-01-01 --end 2025-12-31
-python -m pipeline.features AAPL
-python -m pipeline.detectors AAPL
-python -m pipeline.regression AAPL
+python scripts/fetch_universe.py --hours 8   # slow: GDELT limits requests. Safe to stop and restart
+python scripts/run_pooled.py                 # the main result
 ```
 
----
+And the checks around it:
 
-## Phase 1 panel schema
+| Script | What it answers |
+|---|---|
+| `pooled_checks.py` | Does the result survive other settings, or dropping a sector or a year? |
+| `pooled_detectors.py` | What if the three detectors choose the active days? |
+| `bear_definitions.py` | What if a bear market is defined differently? (11 versions) |
+| `after_earnings.py` | Does beta stay higher after earnings? |
+| `regime_by_sector.py` | Which stocks change in bear markets? |
+| `low_beta_test.py`, `low_beta_checks.py` | Does the low-beta pattern show up in 2000-2016, and what drives it? |
+
+## Where things are
+
+```
+pipeline/
+  prices.py, factors.py, fomc.py, earnings.py   download prices, factors, rate changes and earnings
+  news_loaders/gdelt_timeline.py                daily article counts and tone from GDELT
+  assemble.py                                   puts it all in one daily table per stock
+  regime.py                                     bull or bear
+  attention.py                                  was there unusual news? (the main rule)
+  features.py                                   the part of news tone that earlier days don't predict
+  detectors.py                                  Kalman, Granger and Bai-Perron
+  regression.py                                 the four-group regression for one stock
+  pooled.py                                     the same idea for all stocks together
+  validation.py                                 sanity checks
+scripts/      command-line tools, including everything listed above
+docs/         rules, results, method and history
+notebooks/    step-by-step walkthroughs (still showing the May 2026 results)
+app.py        the interactive explorer
+data/         downloads are kept here and not committed, apart from the stock list
+results/      output, not committed
+```
+
+More detail: [how the news data is handled](docs/data_pipeline.md), [what changed and why](docs/CHANGELOG.md),
+[what's next](docs/NEXT_STEPS.md).
+
+## What is in the daily panel
 
 `data/processed/{ticker}_panel.parquet` — 19 columns:
 
@@ -137,51 +140,30 @@ python -m pipeline.regression AAPL
 | `close_<ticker>`, `ret_<ticker>`, `logret_<ticker>` | yfinance |
 | `close_spy`, `ret_spy`, `logret_spy` | yfinance |
 | `mkt_rf`, `smb`, `hml`, `rmw`, `cma`, `mom`, `rf` | Ken French |
-| `is_fomc`, `mp_surprise` | hardcoded FOMC dates + FRED `DFEDTARU` Δ proxy |
-| `is_earnings`, `sue` | yfinance |
+| `is_fomc`, `mp_surprise` | hardcoded FOMC dates + FRED `DFEDTARU` Δ proxy (positive = tightening); weekend dates move to the next trading day |
+| `is_earnings`, `sue` | yfinance; after-close announcements are dated to the next trading day; `sue` = (actual − expected) / \|expected\|, and days above 1 in size are left out of the regressions |
 | `news_count` | configured news loader |
 | `excess_ret_<ticker>` | derived: `ret − rf` |
 
 Caches sit in `data/raw/`. Delete to force re-fetch.
 
----
+## What to keep in mind about the data
 
-## Streamlit explorer
-
-`streamlit run app.py` launches a 6-section dashboard:
-
-1. Price chart with bull/bear shading + news-active windows + FOMC/earnings markers
-2. Kalman time-varying β (news → return) with 95% credible band
-3. 4-bucket coefficient heatmap (5 panels: α, β_mkt, θ_FOMC, θ_SUE, θ_news)
-4. Pairwise Wald test table with Romano-Wolf q-values + significance stars
-5. Detector validation metrics (earnings hit rate, FOMC overlap, placebo, OOS stability)
-6. Per-bucket sample sizes (warns if any < 100)
-
-Sidebar controls regime params (DMA window, drawdown threshold, recovery),
-detector params (Granger window/lags, BP min-segment, smoother), and news
-source (`csv` real corpus / `empty` Phase 1 only).
-
----
-
-## Known data limitations
-
-1. **MP surprises** are a Δ-rate proxy from FRED DFEDTARU, not true high-frequency Kuttner (2001) surprises. The latter requires Fed Funds futures intraday quotes (paid).
-2. **Earnings** coverage is shallow — yfinance returns ~5y; pre-2020 SUE is NaN. Upgrade path: I/B/E/S via WRDS for full-sample coverage.
-3. **News corpus** truncates at 2017-01-01 (GDELT 2.0 DOC API limit). Pre-2017 backfill needs GDELT 1.0 via BigQuery (separate setup).
-4. **News query precision** — we filter to articles whose headline mentions the ticker, an alias, or a per-ticker product/exec term. Reduces noise but may miss articles where the company is referenced obliquely. Documented in [`docs/data_pipeline.md`](docs/data_pipeline.md) §11.
+1. **MP surprises** are a Δ-rate proxy from FRED DFEDTARU, not true high-frequency Kuttner (2001) surprises. The latter requires Fed Funds futures intraday quotes (paid). Positive values are tightening, so a negative θ_FOMC means the stock falls when rates rise. The emergency cut of Sunday 2020-03-15 is dated to Monday.
+2. **Earnings** come from yfinance, which now returns 64 AAPL announcements for 2010-2025. SUE is a proxy, (actual − estimate) / |estimate|. Coverage for other tickers may be shorter. Upgrade path: I/B/E/S via WRDS.
+3. **News data** starts at 2017-01-01 (GDELT 2.0 DOC API limit). Days before that are excluded, not treated as dormant. Pre-2017 backfill needs GDELT 1.0 via BigQuery (separate setup).
+4. **Few events per bucket** — θ_SUE and θ_FOMC are identified only by earnings days and rate changes. Coefficients from a bucket with fewer than 100 days, or fewer than 10 such events, are flagged unreliable and not tested.
+5. **News day** — GDELT's daily bins are UTC days, which end at 19:00 or 20:00 New York time, so day *t* includes some after-close news. Weekend and holiday news is moved to the next trading day.
+6. **News query precision** — the timeline query matches company names anywhere in an article, so it includes passing mentions. The article-level loader (`gdelt_doc.py`) also filters on headline and publisher. See [`docs/data_pipeline.md`](docs/data_pipeline.md) §11.
 
 See [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the full audit of data sources tried and abandoned (FNSPID, Kaggle Benzinga, Brianferrell787, news APIs, etc.).
 
----
-
-## Environment gotchas
+## If something breaks
 
 - **`pandas-datareader` is broken under pandas 3.0** — we hit Ken French ZIPs directly.
 - **`transformers.AutoTokenizer` and `transformers.pipeline` import torchvision**, which has a torch 2.8 / torchvision 0.26 mismatch on macOS. Workaround: use `BertTokenizer` + `BertForSequenceClassification` directly. We uninstalled `torchvision` (not needed for text models).
 - **FinBERT-tone** needs `sentencepiece` for the slow-tokenizer path.
-- **GDELT rate limit** documented at 1 req/5s but real throttling is more aggressive. Pace at ≥7s; ≥10s for unattended overnight runs.
-
----
+- **GDELT rate limit** documented at 1 req/5s but real throttling is more aggressive. The timeline loader sends one request at a time across all threads and waits 12s between them; replies are cached in `data/raw/gdelt_responses/`.
 
 ## Citations
 
@@ -192,7 +174,7 @@ If you use this code or methodology in academic work:
   author = {TJ},
   title = {Regime × News-State Conditional Asset Pricing},
   year = {2026},
-  howpublished = {\url{https://github.com/<owner>/regime-news-classification}},
+  howpublished = {\url{https://github.com/Tanishq162006/regime-news-classification}},
   note = {Dataism Laboratory for Quantitative Finance, UCSD}
 }
 ```
@@ -213,11 +195,6 @@ If you use this code or methodology in academic work:
 - Loughran & McDonald (2011), finance-specific sentiment lexicon
 - Romano & Wolf (2005), stepwise multiple testing
 
----
+## Questions
 
-## Contributing / contact
-
-This is a single-author research project. Bug reports, methodology questions,
-and reproduction issues welcome via GitHub issues. For the original research
-design (problem statement, hypotheses, identification strategy), see the
-methodology spec at the top of [`docs/data_pipeline.md`](docs/data_pipeline.md).
+Found a bug, or something that doesn't add up? Please open an issue.

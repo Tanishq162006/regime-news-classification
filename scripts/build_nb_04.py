@@ -22,14 +22,43 @@ $$r^{ex}_t = \\sum_{k,n} \\alpha_{k,n} D_{k,n}
 
 with HAC standard errors (Newey-West, lags = 5).
 
-Then runs all C(4,2) × 5 = 30 pairwise Wald tests across buckets and
-applies a Romano-Wolf stepdown bootstrap for FWER control.
+Then compares buckets with up to C(4,2) × 5 = 30 pairwise Wald tests and
+applies a Romano-Wolf stepdown correction for FWER control. The null distribution
+comes from a studentized block wild bootstrap: residuals are sign-flipped in blocks
+of 10 days, the model is refit, and each contrast is divided by its own HAC SE.
+Two q-values are reported: `rw_qvalue` within a coefficient family and
+`rw_qvalue_all` across every tested contrast.
 
-Hypotheses to inspect (design doc §3.3):
-- **H1**: β_{bull,active} ≠ β_{bull,dormant}
-- **H2**: β_{bear,active} ≫ β_{bull,active}
-- **H3**: θ^FOMC_{bear,active} most extreme of the four
-- **H4**: θ^news_{·,active} ≫ θ^news_{·,dormant}  (validates the detector)"""))
+**News states**, in the order shown:
+1. **Volume, previous day** (`_vol`) — the main result. Active if the stock's share of all
+   GDELT articles on day *t*-1 was above the 80th percentile of the 60 days before.
+   Fixed in `docs/NEWS_STATE_RULE.md` before it was run.
+2. **Volume, same day** (`_same`) — descriptive. Large price moves create same-day news.
+3. **Detectors, full-sample** — robustness, descriptive (Kalman, Granger, Bai-Perron).
+4. **Detectors, one-sided** (`_rt`) — robustness, using only earlier days.
+
+**Sample.** Only days with a defined news state enter. GDELT starts in 2017, so
+2010–2016 is left out rather than counted as dormant. The one-sided detector state
+also needs about two years of history first, and its regression uses `sent_innov_rt`.
+The other three use `sent_innov`. The regime is lagged one day.
+
+**Event counts.** θ_SUE is identified by earnings days and θ_FOMC by FOMC days on
+which the target rate changed. A coefficient is marked unreliable, and not tested,
+if its bucket has fewer than 100 days or, for these two, fewer than 10 such events.
+
+**Sign of θ_FOMC.** `mp_surprise` is the change in the target rate, positive =
+tightening. A negative θ_FOMC means the stock falls when rates rise.
+
+Hypotheses, as fixed in `docs/NEWS_STATE_RULE.md`. Supported means the expected sign
+and a within-family q below 0.05 under the main rule:
+- **H1**: β_{bull,active} > β_{bull,dormant}
+- **H2**: β_{bear,active} > β_{bull,active}
+- **H3**: θ^FOMC_{bear,active} vs θ^FOMC_{bear,dormant}, only if both have 10 rate changes
+- **H4**: θ^news_{bull,active} > θ^news_{bull,dormant}, and the same in bear
+
+**H4.** The volume state is not selected on the return–news slope, so it is a fair test.
+The one-sided detector state is a check on it. Full-sample detector labels are chosen
+where the slope is significant, so a gap in θ^news is partly built in there."""))
 
 cells.append(nbf.v4.new_code_cell("""import sys
 from pathlib import Path
@@ -57,88 +86,103 @@ panel = pd.read_parquet(PANEL_PATH)
 panel.index = pd.to_datetime(panel.index)
 if "is_bull" not in panel.columns:
     panel = attach_regime(panel)
+assert "news_state_vol" in panel.columns, (
+    f"{PANEL_PATH} predates the volume news state. "
+    f"Run: python scripts/run_pipeline.py --ticker {TICKER}"
+)
 
-result = run_regression(panel, TICKER, hac_lags=5, rw_bootstrap=1000)
-print(f"n_obs = {result.n_obs:,}   R² = {result.r2:.4f}")"""))
+STATES = {
+    "volume, previous day (main)": "news_state_vol",
+    "volume, same day (descriptive)": "news_state_same",
+    "detectors, full-sample (robustness)": "news_state",
+    "detectors, one-sided (robustness)": "news_state_rt",
+}
+results = {
+    label: run_regression(panel, TICKER, hac_lags=5, rw_bootstrap=1000, state_col=col)
+    for label, col in STATES.items()
+}
+for label, r in results.items():
+    print(f"{label:36s} n_obs = {r.n_obs:,}   R² = {r.r2:.4f}")"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 1. Per-bucket sample sizes\n\nWarn on any bucket with n < 100 (under-identified)."))
+cells.append(nbf.v4.new_markdown_cell("## 1. Per-bucket sample sizes and event counts\n\nBuckets with n < 100 are under-identified. `n_earnings` and `n_fomc_moves` are the days that identify θ_SUE and θ_FOMC."))
 
-cells.append(nbf.v4.new_code_cell("""bn = result.bucket_n.copy()
-fig, ax = plt.subplots(figsize=(8, 3.5))
-colors = ["tab:red" if u else "tab:blue" for u in bn["underidentified"]]
-ax.barh(bn["bucket"], bn["n"], color=colors, alpha=0.85)
-for i, (n, u) in enumerate(zip(bn["n"], bn["underidentified"])):
-    txt = f"{n:,}" + ("  ⚠ <100" if u else "")
-    ax.text(n, i, "  " + txt, va="center", fontsize=10)
-ax.axvline(100, color="black", lw=0.8, ls="--", label="n=100 threshold")
-ax.set_xlabel("trading days in bucket")
-ax.set_title(f"{TICKER} — per-bucket sample sizes")
-ax.legend(loc="lower right")
+cells.append(nbf.v4.new_code_cell("""fig, axes = plt.subplots(2, 2, figsize=(14, 7), sharey=True)
+for ax, (label, r) in zip(axes.flat, results.items()):
+    bn = r.bucket_n
+    colors = ["tab:red" if u else "tab:blue" for u in bn["underidentified"]]
+    ax.barh(bn["bucket"], bn["n"], color=colors, alpha=0.85)
+    for i, row in enumerate(bn.itertuples()):
+        ax.text(row.n, i, f"  {row.n:,}d, {row.n_earnings} earn, {row.n_fomc_moves} rate chg",
+                va="center", fontsize=9)
+    ax.set_xlim(0, bn["n"].max() * 1.8)
+    ax.axvline(100, color="black", lw=0.8, ls="--", label="n=100 threshold")
+    ax.set_xlabel("trading days in bucket")
+    ax.set_title(f"{TICKER} — {label}")
+axes[0, 0].legend(loc="lower right")
 plt.tight_layout()
 plt.show()
-bn"""))
+pd.concat({label: r.bucket_n.set_index("bucket") for label, r in results.items()})"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 2. Coefficient heatmap (5 panels)\n\nOne panel per coefficient family. Cells show point estimate; color = signed magnitude; annotation includes t-stat in brackets."))
+cells.append(nbf.v4.new_markdown_cell("## 2. Coefficient heatmap (5 panels)\n\nOne row of panels per news state (main result on top), one panel per coefficient family. Cells show the point estimate and t-stat; color = signed magnitude. Grey cells are unreliable (too few days or events) and should not be interpreted."))
 
-cells.append(nbf.v4.new_code_cell("""coef_table = result.coef_table.copy()
-coef_table["bucket"] = pd.Categorical(coef_table["bucket"],
-                                      categories=[f"{k}_{n}" for k, n in BUCKETS],
-                                      ordered=True)
-
+cells.append(nbf.v4.new_code_cell("""buckets = [f"{k}_{n}" for k, n in BUCKETS]
 coef_families = ["alpha", "beta_mkt", "theta_fomc", "theta_sue", "theta_news"]
-fig, axes = plt.subplots(1, 5, figsize=(20, 4.5), sharey=True)
+fig, axes = plt.subplots(len(results), 5, figsize=(20, 4.5 * len(results)), sharey=True)
 
-for ax, fam in zip(axes, coef_families):
-    sub = coef_table[coef_table["coef"] == fam].sort_values("bucket")
-    grid = sub.pivot(index="bucket", columns="coef", values="estimate")
-    annot = sub.apply(lambda r: f"{r['estimate']:.4g}\\n(t={r['t']:.2f})", axis=1).to_frame()
-    annot.index = sub["bucket"]
-    annot.columns = [fam]
-    sns.heatmap(grid, annot=annot.values, fmt="", center=0, cmap="RdBu_r",
-                cbar=False, linewidths=0.5, ax=ax)
-    ax.set_xlabel("")
-    ax.set_ylabel("")
-    ax.set_title(fam)
+for axrow, (label, r) in zip(axes, results.items()):
+    for ax, fam in zip(axrow, coef_families):
+        sub = r.coef_table[r.coef_table["coef"] == fam].set_index("bucket").reindex(buckets)
+        shown = sub["estimate"].where(sub["reliable"].astype(bool))
+        lim = shown.abs().max()
+        lim = lim if lim > 0 else 1.0  # also covers all-NaN
+        ax.set_facecolor("lightgrey")  # shows through where a cell is masked
+        sns.heatmap(shown.to_frame(fam), mask=shown.isna().to_frame(fam), cmap="RdBu_r",
+                    vmin=-lim, vmax=lim, cbar=False, linewidths=0.5, ax=ax)
+        for i, (_, row) in enumerate(sub.iterrows()):
+            text = "not estimated" if pd.isna(row["estimate"]) else f"{row['estimate']:.4g}\\n(t={row['t']:.2f})"
+            dark = pd.notna(shown.iloc[i]) and abs(shown.iloc[i]) > 0.6 * lim
+            ax.text(0.5, i + 0.5, text, ha="center", va="center", fontsize=10,
+                    color="white" if dark else "dimgrey" if pd.isna(shown.iloc[i]) else "black")
+        ax.set_xlabel("")
+        ax.set_ylabel(label if fam == coef_families[0] else "")
+        ax.set_title(fam)
 
 plt.suptitle(f"{TICKER} — 4-bucket conditional coefficients (HAC SE)", y=1.02)
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 3. Pairwise Wald tests (with Romano-Wolf q-values)\n\nFor each coefficient family we test all 6 bucket pairs. q-values are FWER-controlled via stepdown bootstrap."))
+cells.append(nbf.v4.new_markdown_cell("## 3. Pairwise Wald tests (with Romano-Wolf q-values)\n\nFor each coefficient family we compare all 6 bucket pairs. Stars use `rw_qvalue`, which controls FWER within a family. Pairs with an unreliable coefficient on either side are not tested and stay blank."))
 
-cells.append(nbf.v4.new_code_cell("""pairs = result.pairs.copy()
-pairs["sig"] = pairs["rw_qvalue"].map(lambda q: "***" if q < 0.001 else "**" if q < 0.01 else "*" if q < 0.05 else "")
+cells.append(nbf.v4.new_code_cell("""def stars(q):
+    return " ***" if q < 0.001 else " **" if q < 0.01 else " *" if q < 0.05 else ""
 
-# Compact heatmap: rows = (bucket_a, bucket_b), cols = coefficient family, value = signed t
-pairs["pair"] = pairs["bucket_a"] + " vs " + pairs["bucket_b"]
-heat_t = pairs.pivot_table(index="pair", columns="coef", values="t_stat")
-heat_q = pairs.pivot_table(index="pair", columns="coef", values="rw_qvalue")
-
-# Annotate cells with "t (q)"
-annot = heat_t.copy().astype(object)
-for r in heat_t.index:
-    for c in heat_t.columns:
-        t = heat_t.loc[r, c]
-        q = heat_q.loc[r, c]
-        if pd.isna(t):
-            annot.loc[r, c] = ""
-        else:
-            star = " ***" if q < 0.001 else " **" if q < 0.01 else " *" if q < 0.05 else ""
-            annot.loc[r, c] = f"{t:.1f}\\n(q={q:.2f}){star}"
-
-fig, ax = plt.subplots(figsize=(11, 6.5))
-sns.heatmap(heat_t, annot=annot.values, fmt="", center=0, cmap="RdBu_r",
-            cbar_kws={"label": "t-stat (positive → bucket_a > bucket_b)"},
-            linewidths=0.5, ax=ax)
-ax.set_title(f"{TICKER} — pairwise Wald tests with Romano-Wolf q-values\\n* q<.05  ** q<.01  *** q<.001")
-ax.set_xlabel("coefficient family")
-ax.set_ylabel("bucket pair")
+fig, axes = plt.subplots(2, 2, figsize=(20, 13), sharey=True)
+for ax, (label, r) in zip(axes.flat, results.items()):
+    pairs = r.pairs.copy()
+    pairs["pair"] = pairs["bucket_a"] + " vs " + pairs["bucket_b"]
+    pairs["t_stat"] = pairs["t_stat"].where(pairs["testable"])
+    heat_t = pairs.pivot(index="pair", columns="coef", values="t_stat")[coef_families]
+    heat_q = pairs.pivot(index="pair", columns="coef", values="rw_qvalue")[coef_families]
+    annot = heat_t.astype(object)
+    for i in heat_t.index:
+        for c in heat_t.columns:
+            t, q = heat_t.loc[i, c], heat_q.loc[i, c]
+            annot.loc[i, c] = "" if pd.isna(q) else f"{t:.1f}\\n(q={q:.2f}){stars(q)}"
+    lim = heat_t.abs().max().max()
+    lim = lim if lim > 0 else 1.0
+    ax.set_facecolor("lightgrey")
+    sns.heatmap(heat_t, mask=heat_t.isna(), annot=annot.to_numpy(), fmt="", cmap="RdBu_r",
+                vmin=-lim, vmax=lim, linewidths=0.5, ax=ax,
+                cbar_kws={"label": "t-stat (positive → bucket_a > bucket_b)"})
+    ax.set_title(f"{TICKER} — {label}\\n* q<.05  ** q<.01  *** q<.001")
+    ax.set_xlabel("coefficient family")
+    ax.set_ylabel("bucket pair")
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 4. Hypothesis check (H1 / H2 / H3 / H4)"))
+cells.append(nbf.v4.new_markdown_cell("## 4. Hypothesis check (H1 / H2 / H3 / H4)\n\nThe first block is the test. The others are descriptive or robustness checks. The signs in brackets are the expected ones."))
 
-cells.append(nbf.v4.new_code_cell("""def lookup_pair(coef, a, b):
+cells.append(nbf.v4.new_code_cell("""def lookup_pair(pairs, coef, a, b):
     m = (pairs["coef"] == coef) & (pairs["bucket_a"] == a) & (pairs["bucket_b"] == b)
     if m.sum():
         return pairs.loc[m].iloc[0]
@@ -149,35 +193,46 @@ cells.append(nbf.v4.new_code_cell("""def lookup_pair(coef, a, b):
     return row
 
 def fmt(row, label):
-    print(f"  {label:50s} diff={row['diff']:+.4g}  t={row['t_stat']:+.2f}  q={row['rw_qvalue']:.4f}")
+    if not row["testable"]:
+        print(f"  {label:50s} not testable (too few days or events)")
+        return
+    print(f"  {label:50s} diff={row['diff']:+.4g}  t={row['t_stat']:+.2f}  "
+          f"q={row['rw_qvalue']:.4f}  q_all={row['rw_qvalue_all']:.4f}")
 
-print("H1: β_mkt  bull_active vs bull_dormant")
-fmt(lookup_pair("beta_mkt", "bull_active", "bull_dormant"), "β_bull_active − β_bull_dormant")
+for version, r in results.items():
+    p = r.pairs
+    print("=" * 20, version, "=" * 20)
+    print("H1: β_mkt  bull_active vs bull_dormant  (expect > 0)")
+    fmt(lookup_pair(p, "beta_mkt", "bull_active", "bull_dormant"), "β_bull_active − β_bull_dormant")
 
-print("H2: β_mkt  bear_active vs bull_active  (expect bear > bull)")
-fmt(lookup_pair("beta_mkt", "bear_active", "bull_active"), "β_bear_active − β_bull_active")
+    print("H2: β_mkt  bear_active vs bull_active  (expect > 0)")
+    fmt(lookup_pair(p, "beta_mkt", "bear_active", "bull_active"), "β_bear_active − β_bull_active")
 
-print("H3: θ_FOMC  bear_active vs others (expect bear_active most extreme)")
-for other in ["bull_active", "bull_dormant", "bear_dormant"]:
-    fmt(lookup_pair("theta_fomc", "bear_active", other), f"θ_FOMC bear_active − {other}")
+    print("H3: θ_FOMC  bear_active vs bear_dormant  (needs 10 rate changes in both)")
+    fmt(lookup_pair(p, "theta_fomc", "bear_active", "bear_dormant"), "θ_FOMC bear_active − bear_dormant")
 
-print("H4: θ_news  active vs dormant within each regime (expect active >> dormant)")
-fmt(lookup_pair("theta_news", "bull_active", "bull_dormant"), "θ_news bull_active − bull_dormant")
-fmt(lookup_pair("theta_news", "bear_active", "bear_dormant"), "θ_news bear_active − bear_dormant")"""))
+    note = "  [cannot test H4]" if STATES[version] == "news_state" else ""
+    print(f"H4: θ_news  active vs dormant within each regime  (expect > 0){note}")
+    fmt(lookup_pair(p, "theta_news", "bull_active", "bull_dormant"), "θ_news bull_active − bull_dormant")
+    fmt(lookup_pair(p, "theta_news", "bear_active", "bear_dormant"), "θ_news bear_active − bear_dormant")
+    print()"""))
 
 cells.append(nbf.v4.new_markdown_cell("""## Phase 3 takeaways
 
 The 4-bucket × 5-coefficient design produces a 23-parameter HAC-OLS spec
-(20 interactions + 3 controls). With a real news corpus in place, inspect:
+(20 interactions + 3 controls); coefficients with no event in a bucket are left
+out. Inspect:
 
-- Per-bucket sample sizes — flag any bucket with n < 100 as under-identified.
-- H1: β_mkt(bull,active) ≠ β_mkt(bull,dormant) — does market loading shift across news states within the same regime?
-- H2: β_mkt(bear,active) ≫ β_mkt(bull,active) — news-driven amplification interacting with bear regimes?
-- H3: θ_FOMC(bear,active) most extreme of the four — macro shocks landing hardest when bear + news-driven?
-- H4: θ_news(·,active) ≫ θ_news(·,dormant) — does the detector validate itself by construction?
-- Romano-Wolf q-values give FWER-controlled significance across the 6 pairwise tests per coefficient family.
+- Per-bucket sample sizes and event counts. A bucket can have hundreds of days and still hold only a few earnings or rate changes.
+- The hypotheses are judged on the previous-day volume state only. The other states show how much the answer depends on the definition of news-active.
+- H1: β_mkt(bull,active) > β_mkt(bull,dormant) — does market loading shift across news states within the same regime?
+- H2: β_mkt(bear,active) > β_mkt(bull,active) — news-driven amplification interacting with bear regimes?
+- H3: θ_FOMC(bear,active) vs θ_FOMC(bear,dormant) — do rate changes land harder when bear + news-driven? Testable only with 10 rate changes in both.
+- H4: θ_news(·,active) > θ_news(·,dormant) — the volume state is not selected on the return–news slope, so it is a fair test. Do not read H4 from the full-sample detector state.
+- θ_FOMC: positive `mp_surprise` = tightening, so a negative coefficient is the usual sign (stock falls when rates rise). It is a realized rate change, not a surprise measured from futures.
+- `rw_qvalue` controls FWER across the tested pairs of one coefficient family. `rw_qvalue_all` controls it across all tested pairs.
 
-**Phase 3 also ships a Streamlit app**: `streamlit run app.py` — sidebar parameter controls + 6-panel main view (price chart, time-varying β, coefficient heatmap, Wald table, validation summary, bucket sizes)."""))
+**Phase 3 also ships a Streamlit app**: `streamlit run app.py` — sidebar parameter controls + 6-panel main view (price chart, time-varying β, coefficient heatmap, Wald table, validation summary, bucket sizes and event counts), with a choice of the four news states."""))
 
 nb["cells"] = cells
 nb["metadata"] = {

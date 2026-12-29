@@ -16,8 +16,8 @@ Loads and visualizes the assembled panel for a single ticker (default **AAPL**).
 **Sources** (all free / open-source, per the design doc §5):
 - Prices: yfinance (ticker + SPY benchmark)
 - Factors: Ken French FF5 + momentum (direct ZIP fetch)
-- FOMC: hardcoded statement dates 2010–2025 + FRED `DFEDTARU` change as a Kuttner-surprise *proxy*
-- Earnings: yfinance `earnings_dates` (~5y coverage)
+- FOMC: hardcoded statement dates 2010–2025 + FRED `DFEDTARU` change as a Kuttner-surprise *proxy* (positive = tightening); weekend announcements move to the next trading day
+- Earnings: yfinance; after-close announcements are dated to the next trading day
 - News: pluggable loader (default empty; FNSPID / CSV adapters available)
 
 **Run** `python -m pipeline.assemble AAPL` first if `data/processed/AAPL_panel.parquet` is missing."""))
@@ -57,7 +57,7 @@ print(f"date range: {panel.index.min().date()} → {panel.index.max().date()}")
 print(f"columns: {list(panel.columns)}")
 panel.head()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 2. Coverage timeline\n\nWhich variables are populated when? Identifies pre-2020 SUE gap and any other holes."))
+cells.append(nbf.v4.new_markdown_cell("## 2. Coverage timeline\n\nWhich variables are populated when? `sue` is only defined on earnings days, so its row is pale by construction; an empty stretch means missing earnings history."))
 
 cells.append(nbf.v4.new_code_cell("""# Per-column non-null indicator over time, grouped by quarter for readability.
 nonnull = panel.notna().astype(int)
@@ -176,9 +176,9 @@ cells.append(nbf.v4.new_markdown_cell("""## Phase 1 takeaways
 
 - Panel covers 2010-01-05 → 2025-12-30, ~4022 trading days for AAPL.
 - Factors join cleanly with zero NaN — Ken French CSVs aligned correctly to trading calendar.
-- FOMC: 128 statement-day flags landed on trading days (one of the 129 hardcoded fell on a non-trading day).
-- Earnings: only ~22 announcements due to yfinance's ~5y history limit. Pre-2020 SUE is NaN; upgrade to I/B/E/S for the full sample.
-- News column is zero by default — Phase 2 will plug in FinBERT scoring on top of an FNSPID (or user-supplied) corpus.
+- FOMC: 129 announcements. The emergency cut of Sunday 2020-03-15 is dated to Monday 2020-03-16.
+- Earnings: 64 announcements for AAPL over 2010–2025, dated to the first trading day that can react. SUE is a proxy, (actual − estimate) / |estimate|; I/B/E/S would be the upgrade.
+- `news_count` is zero by default. Phase 2 adds daily GDELT tone and volume.
 
 **Next: Phase 2 — News features + three detectors.**"""))
 
