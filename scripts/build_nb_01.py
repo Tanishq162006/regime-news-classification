@@ -9,16 +9,20 @@ OUT = ROOT / "notebooks" / "01_phase1_data_panel.ipynb"
 nb = nbf.v4.new_notebook()
 cells: list = []
 
-cells.append(nbf.v4.new_markdown_cell("""# Phase 1 — Daily Data Panel
+cells.append(nbf.v4.new_markdown_cell("""# 1. The daily data
 
-Loads and visualizes the assembled panel for a single ticker (default **AAPL**).
+Everything starts from one table with a row for every trading day: prices, market factors, interest rate
+decisions and earnings. This notebook loads that table for Apple and checks that it looks right.
 
-**Sources** (all free / open-source, per the design doc §5):
+These notebooks walk through one stock, Apple. The main result uses 55 stocks and is in
+[`docs/POOLED_RESULTS.md`](../docs/POOLED_RESULTS.md).
+
+**Sources** (all free):
 - Prices: yfinance (ticker + SPY benchmark)
 - Factors: Ken French FF5 + momentum (direct ZIP fetch)
 - FOMC: hardcoded statement dates 2010–2025 + FRED `DFEDTARU` change as a Kuttner-surprise *proxy* (positive = tightening); weekend announcements move to the next trading day
 - Earnings: yfinance; after-close announcements are dated to the next trading day
-- News: pluggable loader (default empty; FNSPID / CSV adapters available)
+- News: added in notebook 2
 
 **Run** `python -m pipeline.assemble AAPL` first if `data/processed/AAPL_panel.parquet` is missing."""))
 
@@ -40,8 +44,7 @@ plt.rcParams["figure.figsize"] = (12, 4)
 
 TICKER = "AAPL"
 PANEL_PATH = ROOT / "data" / "processed" / f"{TICKER}_panel.parquet"
-print("repo root :", ROOT)
-print("panel file:", PANEL_PATH, "exists =", PANEL_PATH.exists())"""))
+print("panel file:", PANEL_PATH.relative_to(ROOT), "| exists:", PANEL_PATH.exists())"""))
 
 cells.append(nbf.v4.new_markdown_cell("## 1. Load panel"))
 
@@ -172,15 +175,17 @@ plt.show()
 print("means:")
 print(groups.groupby("bucket")["abs_ret_pct"].agg(["mean", "median", "count"]).round(3))"""))
 
-cells.append(nbf.v4.new_markdown_cell("""## Phase 1 takeaways
+cells.append(nbf.v4.new_markdown_cell("""## What we see
 
-- Panel covers 2010-01-05 → 2025-12-30, ~4022 trading days for AAPL.
-- Factors join cleanly with zero NaN — Ken French CSVs aligned correctly to trading calendar.
-- FOMC: 129 announcements. The emergency cut of Sunday 2020-03-15 is dated to Monday 2020-03-16.
-- Earnings: 64 announcements for AAPL over 2010–2025, dated to the first trading day that can react. SUE is a proxy, (actual − estimate) / |estimate|; I/B/E/S would be the upgrade.
-- `news_count` is zero by default. Phase 2 adds daily GDELT tone and volume.
+- The table covers 4,022 trading days, from 2010-01-05 to 2025-12-30, and the market factors have no gaps.
+- **The dates line up.** Apple moves 3.9% on an average earnings day, against 1.2% on an average day. If the earnings dates were off by a day,
+  that gap would mostly disappear.
+- Days with an interest rate announcement are a little livelier than usual (1.8%), but much less so than earnings days.
+- There are 129 rate announcements and 64 earnings reports. Most announcements leave the rate unchanged, so only the days with a change tell us about rates.
+- `sue` is the earnings surprise: (actual - expected) / |expected|. It is only filled in on earnings days.
+- `news_count` is a placeholder and stays at zero. The real news data comes next.
 
-**Next: Phase 2 — News features + three detectors.**"""))
+**Next: notebook 2 adds the news.**"""))
 
 nb["cells"] = cells
 nb["metadata"] = {

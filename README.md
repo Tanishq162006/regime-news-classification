@@ -43,7 +43,7 @@ A few other things came out of the checks:
 The full tables are in [`docs/POOLED_RESULTS.md`](docs/POOLED_RESULTS.md).
 
 > The Apple results published here in May 2026 were wrong. Among other things, returns were matched with the wrong day's news.
-> [`docs/CHANGELOG.md`](docs/CHANGELOG.md) lists what was fixed. Please don't cite the old numbers. The notebooks still show them.
+> [`docs/CHANGELOG.md`](docs/CHANGELOG.md) lists what was fixed. Please don't cite the old numbers.
 
 ## How it works
 
@@ -122,7 +122,7 @@ pipeline/
   validation.py                                 sanity checks
 scripts/      command-line tools, including everything listed above
 docs/         rules, results, method and history
-notebooks/    step-by-step walkthroughs (still showing the May 2026 results)
+notebooks/    step-by-step walkthrough for one stock, Apple
 app.py        the interactive explorer
 data/         downloads are kept here and not committed, apart from the stock list
 results/      output, not committed

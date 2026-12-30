@@ -9,6 +9,8 @@ A running history of the project: what was built, what went wrong, and what we t
 We tested the five trading days after each earnings report and found no lasting rise (-0.042, q 0.105). The earnings day itself points up but is too uncertain to call
 (+0.093, q 0.342). See [`EARNINGS_RESULTS.md`](EARNINGS_RESULTS.md). New script: `scripts/after_earnings.py`.
 
+Notebooks 01-04 were also rebuilt and rerun on the corrected code. They replace the May 2026 versions, which showed the wrong Apple results.
+
 ---
 
 ## 2026-12-29: Eleven ways to define a bear market
@@ -127,8 +129,7 @@ came the next day.
   unreliable coefficients. Changing the ticker or dates now recomputes everything;
   before, the detector step could return the previous ticker's results from cache.
   Slider ranges exclude detector settings that cannot be estimated.
-- The builders for notebooks 01-04 are updated. The committed notebooks still hold
-  the May 2026 outputs until they are rebuilt and rerun: **rerun pending**.
+- The builders for notebooks 01-04 are updated. The notebooks themselves were rerun on 2026-12-30.
 
 ### Main news state: abnormal news volume
 
@@ -508,31 +509,21 @@ since REST requests go out one at a time whatever the number of workers.
 
 ---
 
-## Current Live State
+## Where things stand
 
-As of 2026-12-24:
+As of 2026-12-30:
 
-- **Phase 1, 2, 3**: code complete and corrected; eight stocks run 2026-12-24 (AAPL, JPM, JNJ, GOOGL, NFLX, DIS, HD, NKE); pooled test on 55 stocks run 2026-12-25
-- **Streamlit app**: four news states, default previous-day news volume; runs without errors on real AAPL data for all four
-- **Notebooks 01-04**: committed outputs are from May 2026 and superseded; rebuild and rerun pending
-- **Pipeline runner**: `scripts/run_pipeline.py` works for the tickers with a company name on file
-
----
-
-## Next Steps
-
-1. **Rerun MSFT, NVDA and JNJ**, then rebuild and rerun notebooks 01-04
-2. **Sample universe scaling test** — `run_pipeline.py --tickers AAPL,MSFT,NVDA,JNJ,JPM` (AAPL and JPM done) to validate the per-ticker path on real diverse stocks
-3. **Phase 4 proper** — set up GDELT BigQuery + service account, build `GdeltBigQueryLoader`, run S&P 500 in parallel
-4. **Optional v2 backfill** — GDELT 1.0 via BigQuery for 2010-2016 coverage to add bear_active days
-5. **Phase 5/6** — cross-sectional sorts/clusters, ICAIF paper draft
+- **Main test:** done on 55 stocks, with all the checks ([`POOLED_RESULTS.md`](POOLED_RESULTS.md)).
+- **App:** runs, with four news definitions to choose from. The default is the previous day's news volume.
+- **Notebooks 01-04:** rerun on the corrected code, for Apple.
+- **What's left:** see [`NEXT_STEPS.md`](NEXT_STEPS.md).
 
 ---
 
 ## How to Reproduce
 
 ```bash
-git clone https://github.com/<owner>/regime-news-classification.git
+git clone https://github.com/Tanishq162006/regime-news-classification.git
 cd regime-news-classification
 pip install -r requirements.txt
 

@@ -9,9 +9,16 @@ OUT = ROOT / "notebooks" / "04_phase3_regression.ipynb"
 nb = nbf.v4.new_notebook()
 cells: list = []
 
-cells.append(nbf.v4.new_markdown_cell("""# Phase 3 — 4-bucket conditional regression
+cells.append(nbf.v4.new_markdown_cell("""# 4. Does Apple behave differently after unusual news?
 
-Fits the full §3.3 specification:
+We now have four groups of days: bull or bear market, with or without unusual news the day before. One regression gives
+each group its own beta (how much Apple moves with the market) and its own reaction to rate changes, earnings and news tone.
+Then we test whether the groups differ.
+
+These notebooks walk through one stock, Apple. The main result uses 55 stocks and is in
+[`docs/POOLED_RESULTS.md`](../docs/POOLED_RESULTS.md).
+
+The regression:
 
 $$r^{ex}_t = \\sum_{k,n} \\alpha_{k,n} D_{k,n}
           + \\sum_{k,n} \\beta_{k,n} \\text{MKT}_t D_{k,n}
@@ -77,7 +84,7 @@ plt.rcParams["figure.figsize"] = (12, 4)
 
 TICKER = "AAPL"
 PANEL_PATH = ROOT / "data" / "processed" / f"{TICKER}_panel_full.parquet"
-print("panel:", PANEL_PATH, "exists =", PANEL_PATH.exists())"""))
+print("panel:", PANEL_PATH.relative_to(ROOT), "| exists:", PANEL_PATH.exists())"""))
 
 cells.append(nbf.v4.new_code_cell("""from pipeline.regime import attach_regime
 from pipeline.regression import run_regression, BUCKETS
@@ -217,22 +224,25 @@ for version, r in results.items():
     fmt(lookup_pair(p, "theta_news", "bear_active", "bear_dormant"), "θ_news bear_active − bear_dormant")
     print()"""))
 
-cells.append(nbf.v4.new_markdown_cell("""## Phase 3 takeaways
+cells.append(nbf.v4.new_markdown_cell("""## What we see
 
-The 4-bucket × 5-coefficient design produces a 23-parameter HAC-OLS spec
-(20 interactions + 3 controls); coefficients with no event in a bucket are left
-out. Inspect:
+Under the main rule, **nothing is significant for Apple**:
 
-- Per-bucket sample sizes and event counts. A bucket can have hundreds of days and still hold only a few earnings or rate changes.
-- The hypotheses are judged on the previous-day volume state only. The other states show how much the answer depends on the definition of news-active.
-- H1: β_mkt(bull,active) > β_mkt(bull,dormant) — does market loading shift across news states within the same regime?
-- H2: β_mkt(bear,active) > β_mkt(bull,active) — news-driven amplification interacting with bear regimes?
-- H3: θ_FOMC(bear,active) vs θ_FOMC(bear,dormant) — do rate changes land harder when bear + news-driven? Testable only with 10 rate changes in both.
-- H4: θ_news(·,active) > θ_news(·,dormant) — the volume state is not selected on the return–news slope, so it is a fair test. Do not read H4 from the full-sample detector state.
-- θ_FOMC: positive `mp_surprise` = tightening, so a negative coefficient is the usual sign (stock falls when rates rise). It is a realized rate change, not a surprise measured from futures.
-- `rw_qvalue` controls FWER across the tested pairs of one coefficient family. `rw_qvalue_all` controls it across all tested pairs.
+- **H1, beta after unusual news in a bull market:** no difference (-0.007, q = 0.93).
+- **H2, bear against bull markets:** can't be tested, because there are only 87 active days in bear markets and we need 100.
+- **H3, interest rates:** can't be tested. There were 2 rate changes on active bear-market days and we need 10.
+- **H4, news tone:** the reaction is a little stronger on active days (+0.011), but that could easily be chance (q = 0.53). In bear markets it can't be tested.
 
-**Phase 3 also ships a Streamlit app**: `streamlit run app.py` — sidebar parameter controls + 6-panel main view (price chart, time-varying β, coefficient heatmap, Wald table, validation summary, bucket sizes and event counts), with a choice of the four news states."""))
+The other definitions don't give a consistent picture. With same-day news, beta looks higher (+0.22) but isn't significant (q = 0.07). With the detectors that use only earlier
+days, it is significantly *lower* (-0.27, q = 0.006), the opposite of H1.
+
+One stock isn't enough to settle this, which is why the main test uses 55. There, unusual news doesn't change beta the next day either:
+[`docs/POOLED_RESULTS.md`](../docs/POOLED_RESULTS.md).
+
+A note on reading the tables: a negative `theta_fomc` means the stock falls when rates rise. `rw_qvalue` adjusts for the tests within one family of coefficients,
+and `rw_qvalue_all` for all tests together.
+
+To try other settings or stocks, run `streamlit run app.py`."""))
 
 nb["cells"] = cells
 nb["metadata"] = {

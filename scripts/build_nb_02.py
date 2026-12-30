@@ -9,10 +9,14 @@ OUT = ROOT / "notebooks" / "02_phase2_news_features.ipynb"
 nb = nbf.v4.new_notebook()
 cells: list = []
 
-cells.append(nbf.v4.new_markdown_cell("""# Phase 2 — News features (GDELT timeline + sent_innov)
+cells.append(nbf.v4.new_markdown_cell("""# 2. Adding the news
 
-Inspection of the daily news feature pipeline using **GDELT 2.0 TimelineTone**
-as the sentiment source (rather than per-article FinBERT scoring):
+For each day we want two things: how many articles mention the company, and how positive or negative they sound.
+Both come from **GDELT**, a free service that tracks news around the world.
+
+These notebooks walk through one stock, Apple. The main result uses 55 stocks and is in
+[`docs/POOLED_RESULTS.md`](../docs/POOLED_RESULTS.md).
+
 
 1. Two API calls to GDELT return daily `vol` (article count) and `sent` (mean V2Tone) for the entire window. The query uses the company name, plus the ticker only where the ticker is unambiguous.
 2. Put the news on the trading calendar: weekend and holiday news moves to the next trading day, weighted by volume.
@@ -60,8 +64,7 @@ assert RAW_TIMELINE.exists(), (
     f"GDELT timeline not found at {RAW_TIMELINE}. "
     f"Run: python -m pipeline.news_loaders.gdelt_timeline --ticker {TICKER}"
 )
-print("timeline file:", RAW_TIMELINE)
-print("panel file   :", PANEL_FULL, "exists =", PANEL_FULL.exists())"""))
+print("timeline file:", RAW_TIMELINE.relative_to(ROOT))"""))
 
 cells.append(nbf.v4.new_markdown_cell("## 1. Load GDELT timeline"))
 
@@ -162,14 +165,17 @@ ax.set_title(f"{TICKER} — return vs sent_innov  (Pearson ρ = {corr:.3f}, n={l
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("""## Phase 2 features takeaways
+cells.append(nbf.v4.new_markdown_cell("""## What we see
 
-- **GDELT TimelineTone** gives pre-computed daily sentiment for 2017–2025 in two HTTP calls, with no per-article processing.
-- `sent_innov` is the AR(5) residual, so its autocorrelation at lags 1–5 should be close to zero; compare it with raw `sent` in the plot above.
-- `sent_innov_rt` uses AR coefficients from earlier days only, so the one-sided detector state in notebook 03 contains no later information. It needs 252 days of history before its first value.
-- The detectors in notebook 03 look for windows where the return ↔ `sent_innov` relationship is detectable.
+- **Coverage is good.** Apple has news data for 2,248 trading days from 2017 on, with 13 missing days in between.
+- **The number of articles falls over time**, from several hundred a day in 2017 to well under a hundred by 2025. That is why the news rule in notebook 3
+  uses Apple's *share* of all articles and compares it only with the last 60 days.
+- **Tone is sticky.** Today's tone looks a lot like yesterday's, so we keep only the part that earlier days don't predict (`sent_innov`).
+  In the bar chart, almost all of the stickiness is gone.
+- **Good news and good returns go together, but only loosely** (correlation 0.15). This doesn't say which one causes the other.
+- `sent_innov_rt` is the same measure built only from earlier days. The two are nearly identical (correlation 0.99).
 
-**Next: notebook 03 — detectors + ensemble + validation.**"""))
+**Next: notebook 3 decides which days count as unusual news.**"""))
 
 nb["cells"] = cells
 nb["metadata"] = {

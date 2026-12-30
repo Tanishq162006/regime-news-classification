@@ -9,7 +9,13 @@ OUT = ROOT / "notebooks" / "03_phase2_detectors.ipynb"
 nb = nbf.v4.new_notebook()
 cells: list = []
 
-cells.append(nbf.v4.new_markdown_cell("""# Phase 2 — News state, detectors and validation
+cells.append(nbf.v4.new_markdown_cell("""# 3. Which days had unusual news?
+
+This is the key step: sorting days into "active" (unusual news the day before) and "dormant" (ordinary news).
+The main rule simply counts articles. Three statistical detectors serve as a second opinion.
+
+These notebooks walk through one stock, Apple. The main result uses 55 stocks and is in
+[`docs/POOLED_RESULTS.md`](../docs/POOLED_RESULTS.md).
 
 **Main rule: abnormal news volume on the previous day** (`news_state_vol`). Day *t* is
 news-active if the stock's share of all GDELT articles on day *t*-1 was above the 80th
@@ -49,10 +55,10 @@ and the one-sided label can.
 Days outside the news source's coverage (before 2017 for GDELT) have no label in
 any version. They are not counted as dormant.
 
-Plus the §3 regime indicator (200-DMA + 15% drawdown on SPY → bull/bear), lagged one
+The notebook also adds the bull or bear label from SPY (15% fall to start a bear market; 20% recovery and a close above the 200-day average to end it), lagged one
 day: the regime for day *t* uses closes up to the day before.
 
-Validation battery (design doc §6 + Step 6):
+Checks at the end:
 - Earnings hit rate (target ≥ 70%); after-close announcements are dated to the next trading day
 - FOMC overlap (sanity stat)
 - Placebo (label shuffle, target ≈ 0)
@@ -79,7 +85,7 @@ plt.rcParams["figure.figsize"] = (13, 4)
 
 TICKER = "AAPL"
 PANEL_PATH = ROOT / "data" / "processed" / f"{TICKER}_panel_with_news.parquet"
-print("panel file:", PANEL_PATH, "exists =", PANEL_PATH.exists())"""))
+print("panel file:", PANEL_PATH.relative_to(ROOT), "| exists:", PANEL_PATH.exists())"""))
 
 cells.append(nbf.v4.new_markdown_cell("## 1. Load + attach regime"))
 
@@ -167,7 +173,7 @@ ax.legend(loc="upper left")
 plt.tight_layout()
 plt.show()"""))
 
-cells.append(nbf.v4.new_markdown_cell("## 4. Detector agreement — votes over time (robustness, full-sample version)"))
+cells.append(nbf.v4.new_markdown_cell("## 4. Detector agreement — votes over time (robustness, full-sample version)\n\nThe Kalman line sits right under the black ensemble line, because Bai-Perron is always on and Kalman then decides the vote."))
 
 cells.append(nbf.v4.new_code_cell("""labelled = panel[panel["news_eligible"]]
 votes = pd.DataFrame({
@@ -256,23 +262,17 @@ for label, report in reports.items():
     print(f"  test active        : {pct(report.test_active_frac)}")
 print("─" * 50)"""))
 
-cells.append(nbf.v4.new_markdown_cell("""## Phase 2 takeaways
+cells.append(nbf.v4.new_markdown_cell("""## What we see
 
-Diagnostics to inspect:
+- **The main rule behaves as expected.** 464 of 2,207 days are active, or 21%, spread across all years. It aims for roughly the top fifth.
+- **It picks up big earnings news.** Of the 15 earnings reports where Apple moved at least 5%, 14 have an active day within two days.
+- **The three detectors disagree with each other.** Bai-Perron calls every day active, Kalman 1,980 of 2,223 and Granger only 64.
+- **Together they mark 89% of days as active.** They ask whether news and returns are linked, and for Apple they usually are. That leaves few quiet days to
+  compare with, so article volume is the main rule and the detectors are a second opinion.
+- **With the news tone shuffled, the full-sample detectors find nothing** (0% in all 20 shuffles), as they should. The version that uses only earlier days
+  is less reliable: 5% on average, and 48% in one shuffle.
 
-- Active share of the main state. The cut is the top fifth of the past 60 days, so a share near 20% is expected.
-- How far the volume state and the detector states disagree. They answer different questions.
-- Active fraction of each individual detector — A (Kalman), B (Granger), C (Bai-Perron) — should disagree often (different failure modes).
-- A detector state that is on almost every day says that a relationship exists, not that there is more news than usual.
-- Placebo (label shuffle, design doc §6) should drop ensemble active fraction to ≈ 0% — this is the falsifiability check.
-- Earnings hit rate target ≥ 70% (design doc §6).
-
-**Why the detectors are a robustness check.** When the return–news slope is stable, the
-Kalman interval excludes zero on most days and Bai-Perron returns one significant
-segment, so most days are active and the dormant state is thin. The main rule is
-therefore abnormal news volume; see `docs/NEWS_STATE_RULE.md`.
-
-**Next: Phase 3 — 4-bucket regression with the cross of regime × news_state.**"""))
+**Next: notebook 4 compares the four groups of days.**"""))
 
 nb["cells"] = cells
 nb["metadata"] = {
